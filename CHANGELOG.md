@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Render the Bubble Tea TUI to `stderr` instead of `stdout` so shell wrappers
+  such as `cmd=$(mycli explore)` capture only the built command string without
+  ANSI/TUI escape sequences.
 - The flags panel no longer swallows global shortcuts: `q` (and every other
   shortcut) now works while the flags panel is focused. Keys are captured by a
   field only after `Enter` starts editing it, and while editing only `Enter` /
@@ -24,6 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Propagate `WithBinaryName` into the command tree so the tree root, details
+  panel, usage text, and assembled command string all use the configured binary
+  name.
+- Quote built command arguments with POSIX single-quoting so values containing
+  shell metacharacters (`$`, `` ` ``, `*`, `;`, `|`, `~`, `!`, quotes,
+  newlines, or empty strings) cannot expand or split when pasted into a shell.
+- Emit valid `pflag` syntax for `count` flags (`-vvv` / `-v=5` / `--verbose=3`),
+  default-`true` `bool` flags toggled off (`-c=false` / `--color=false`), and
+  flags with `NoOptDefVal` (`--flag=value`), and distinguish explicit empty
+  string values (`SetFlag`) from unset flags (`UnsetFlag`).
 - A flag with a long usage string no longer overflows the details panel and
   breaks the layout while the flags panel is focused; the text now wraps to the
   panel width.

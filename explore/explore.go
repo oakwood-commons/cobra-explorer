@@ -2,6 +2,7 @@ package explore
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -12,11 +13,19 @@ import (
 	"github.com/oakwood-commons/cobra-explorer/internal/theme"
 )
 
+// defaultTUIOutput is where the interactive TUI renders so that stdout remains
+// clean for emitting the assembled command string to a calling shell wrapper.
+var defaultTUIOutput io.Writer = os.Stderr
+
 // Run launches the interactive TUI explorer for the given cobra root command.
-// When the user selects a command and presses Enter, the built command string
-// is printed to stdout and the function returns nil. The calling shell wrapper
-// can capture this output and place it in the readline buffer.
+// The TUI renders to stderr so that when the user selects a command and presses
+// Enter, only the built command string is printed to stdout. A calling shell
+// wrapper can capture stdout and place it in the readline buffer.
 func Run(root *cobra.Command, opts ...Option) error {
+	return run(root, os.Stdout, defaultTUIOutput, nil, opts...)
+}
+
+func run(root *cobra.Command, stdout, tuiOut io.Writer, extraProgOpts []tea.ProgramOption, opts ...Option) error {
 	cfg := defaultConfig()
 	for _, opt := range opts {
 		opt(&cfg)
@@ -36,9 +45,13 @@ func Run(root *cobra.Command, opts ...Option) error {
 		ShowHidden: cfg.showHidden,
 	})
 
-	// AltScreen is requested declaratively by the model's View(); NewProgram no
-	// longer takes a WithAltScreen option in bubbletea v2.
-	p := tea.NewProgram(m)
+	// Render the TUI to stderr (tuiOut) so stdout carries only the built
+	// command string. AltScreen is requested declaratively by the model's
+	// View(); NewProgram no longer takes a WithAltScreen option in bubbletea v2.
+	progOpts := make([]tea.ProgramOption, 0, 1+len(extraProgOpts))
+	progOpts = append(progOpts, tea.WithOutput(tuiOut))
+	progOpts = append(progOpts, extraProgOpts...)
+	p := tea.NewProgram(m, progOpts...)
 	finalModel, err := p.Run()
 	if err != nil {
 		return err
@@ -47,7 +60,7 @@ func Run(root *cobra.Command, opts ...Option) error {
 	// Check if user exited with a command to emit
 	if msg, ok := finalModel.(exitCommander); ok {
 		if cmd := msg.ExitCommand(); cmd != "" {
-			fmt.Fprintln(os.Stdout, cmd)
+			fmt.Fprintln(stdout, cmd)
 		}
 	}
 
@@ -95,7 +108,7 @@ func NewCommand(root *cobra.Command, opts ...Option) *cobra.Command {
 				// the developer configured via WithThemeName.
 				runOpts = append(runOpts, WithThemeName(themeName))
 			}
-			return Run(root, runOpts...)
+			return run(root, cmd.OutOrStdout(), cmd.ErrOrStderr(), nil, runOpts...)
 		},
 	}
 

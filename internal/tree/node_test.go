@@ -92,8 +92,14 @@ func TestBuildTree_ExcludeNames(t *testing.T) {
 
 func TestBuildTree_BinaryNameOverride(t *testing.T) {
 	root := &cobra.Command{Use: "actualname"}
+	root.AddCommand(&cobra.Command{Use: "sub"})
+
 	node := tree.BuildTree(root, tree.BuildOptions{BinaryName: "mycli"})
+	assert.Equal(t, "mycli", node.Name)
 	assert.Equal(t, []string{"mycli"}, node.FullPath)
+	require.Len(t, node.Children, 1)
+	assert.Equal(t, "sub", node.Children[0].Name)
+	assert.Equal(t, []string{"mycli", "sub"}, node.Children[0].FullPath)
 }
 
 func TestBuildTree_InheritedFlags(t *testing.T) {

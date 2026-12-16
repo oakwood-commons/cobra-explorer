@@ -63,6 +63,38 @@ func main() {
 }
 ```
 
+### Shell Integration (Paste to Prompt)
+
+The TUI renders to `stderr` so `stdout` carries only the built command string when you press `Enter` in the command bar. Wrap the subcommand in a shell function to inject the built command directly onto your prompt:
+
+```bash
+# zsh (~/.zshrc)
+explore() {
+    local cmd
+    cmd=$("$@" explore) && [[ -n "$cmd" ]] && print -z "$cmd"
+}
+# Usage: explore mycli
+```
+
+```bash
+# bash (~/.bashrc) - bind Ctrl+G to launch explorer for mycli
+_mycli_explore() {
+    local cmd
+    cmd=$(mycli explore) || return
+    [[ -n "$cmd" ]] && READLINE_LINE="$cmd" && READLINE_POINT=${#READLINE_LINE}
+}
+bind -x '"\C-g": _mycli_explore'
+```
+
+```fish
+# fish (~/.config/fish/config.fish)
+function explore
+    set -l cmd ($argv explore)
+    and test -n "$cmd"
+    and commandline -r -- "$cmd"
+end
+```
+
 ## Try the Demo
 
 The repository ships with a runnable demo CLI under [`examples/basic`](examples/basic/main.go) that wires the explorer into a small Cobra command tree (with `run`, `config`, and `version` commands).
@@ -113,7 +145,7 @@ explore.NewCommand(rootCmd,
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `WithBinaryName(name)` | Override the binary name shown in the TUI | Root command name |
+| `WithBinaryName(name)` | Override the binary name shown in the TUI and emitted in built commands | Root command name |
 | `WithThemeName(name)` | Select a theme preset by name (unknown names fall back to the default) | `"dark"` |
 | `WithLightTheme()` | Use the built-in light theme (shorthand for `WithThemeName("light")`) | — |
 | `WithShowHidden(bool)` | Show hidden commands in the tree | `false` |

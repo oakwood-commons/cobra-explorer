@@ -229,6 +229,22 @@ func TestToggle_ToggleValue(t *testing.T) {
 func TestToggle_DefaultTrue(t *testing.T) {
 	fi := flaginput.New(tree.FlagInfo{Name: "v", Type: "bool", DefValue: "true"})
 	assert.Equal(t, "true", fi.Value())
+	assert.Contains(t, fi.Render(false, false, 80), "[x]")
+
+	// Toggling off emits explicit "false" so the builder can emit --flag=false.
+	fi = fi.HandleKey(key(" "))
+	assert.Equal(t, "false", fi.Value())
+	assert.Contains(t, fi.Render(false, false, 80), "[ ]")
+
+	// Toggling back on restores "true".
+	fi = fi.HandleKey(key("enter"))
+	assert.Equal(t, "true", fi.Value())
+
+	// SetValue("false") unchecks; SetValue("") resets to default ("true").
+	fi = fi.SetValue("false")
+	assert.Equal(t, "false", fi.Value())
+	fi = fi.SetValue("")
+	assert.Equal(t, "true", fi.Value())
 }
 
 func TestToggle_SetValue(t *testing.T) {

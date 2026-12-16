@@ -30,8 +30,13 @@ func buildNode(
 	depth int,
 	opts BuildOptions,
 ) *CommandNode {
+	name := cmd.Name()
+	if parent == nil && len(path) > 0 {
+		name = path[0]
+	}
+
 	node := &CommandNode{
-		Name:        cmd.Name(),
+		Name:        name,
 		FullPath:    append([]string{}, path...),
 		Short:       cmd.Short,
 		Long:        cmd.Long,

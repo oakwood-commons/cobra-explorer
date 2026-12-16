@@ -83,8 +83,30 @@ func TestNew_UsesRootNameAsBinary(t *testing.T) {
 }
 
 func TestNew_BinaryNameOverride(t *testing.T) {
-	m := ready(fixtureRoot(), model.Options{BinaryName: "custom"})
-	assert.Contains(t, m.View().Content, "custom")
+	root := fixtureRoot()
+	m := ready(root, model.Options{BinaryName: "custom"})
+	view := m.View().Content
+	assert.Contains(t, view, "custom")
+	assert.NotContains(t, view, "mycli", "binary name override should replace root name everywhere")
+
+	// Navigate to "status" via the tree (j -> deploy, j -> status, Enter -> select)
+	// so the command uses the tree built with BinaryName: "custom".
+	for _, k := range []string{"j", "j", "enter"} {
+		var cmd tea.Cmd
+		tm, cmd := m.Update(key(k))
+		m = tm.(model.Model)
+		if cmd != nil {
+			tm, _ = m.Update(cmd())
+			m = tm.(model.Model)
+		}
+	}
+
+	assert.Contains(t, m.View().Content, "custom status")
+	_, cmd := m.Update(key("enter"))
+	require.NotNil(t, cmd)
+	exitMsg, ok := cmd().(model.ExitCommandMsg)
+	require.True(t, ok, "expected ExitCommandMsg")
+	assert.Equal(t, "custom status", exitMsg.Command)
 }
 
 func TestInit_ReturnsNil(t *testing.T) {
@@ -374,6 +396,91 @@ func TestFlagToggle_Bool(t *testing.T) {
 	m = tm.(model.Model)
 
 	assert.Contains(t, m.View().Content, "--verbose")
+}
+
+func TestFlagToggle_BoolDefaultTrue(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	run := &cobra.Command{
+		Use:   "run",
+		Short: "Run",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	run.Flags().BoolP("color", "c", true, "enable color")
+	root.AddCommand(run)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "run")})
+	m = tm.(model.Model)
+
+	// Initially matches default (true): flag is omitted from command bar.
+	assert.NotContains(t, m.View().Content, "-c=false")
+
+	// Toggle off: emits -c=false.
+	tm, _ = m.Update(key(" "))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "-c=false")
+
+	// Toggle back on: matches default again and is omitted.
+	tm, _ = m.Update(key(" "))
+	m = tm.(model.Model)
+	assert.NotContains(t, m.View().Content, "-c=false")
+	assert.NotContains(t, m.View().Content, "mycli run -c")
+}
+
+func TestFlagEdit_ClearUnsetsRequiredFlag(t *testing.T) {
+	m := ready(fixtureRoot(), model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "deploy")})
+	m = tm.(model.Model)
+
+	// Set required flag "name" to "prod".
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "prod" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	require.Contains(t, m.View().Content, "-n prod")
+	require.NotContains(t, m.View().Content, "missing")
+
+	// Re-open, clear with Ctrl+U, and commit: flag becomes unset (missing again).
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	assert.Contains(t, m.View().Content, "missing")
+	assert.NotContains(t, m.View().Content, "-n ")
+}
+
+func TestFlagEdit_CountEmitsRepeatedShorthand(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	run := &cobra.Command{
+		Use:   "run",
+		Short: "Run",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	run.Flags().CountP("verbose", "v", "verbosity")
+	root.AddCommand(run)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "run")})
+	m = tm.(model.Model)
+
+	// Start editing count flag, increment twice, commit.
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("+"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("+"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	assert.Contains(t, m.View().Content, "mycli run -vv")
 }
 
 func TestHighlight_UpdatesDescription(t *testing.T) {

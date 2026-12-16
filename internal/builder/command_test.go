@@ -3,6 +3,7 @@ package builder_test
 import (
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -31,8 +32,8 @@ func TestNewBuiltCommand(t *testing.T) {
 	assert.Empty(t, bc.Args)
 }
 
-func TestBuiltCommand_SetFlag(t *testing.T) {
-	bc := builder.NewBuiltCommand(leafNode())
+func TestBuiltCommand_SetFlagAndUnsetFlag(t *testing.T) {
+	bc := builder.NewBuiltCommand(leafNode(tree.FlagInfo{Name: "name", Type: "string"}))
 
 	bc.SetFlag("name", "prod")
 	assert.Equal(t, "prod", bc.FlagValues["name"])
@@ -41,10 +42,19 @@ func TestBuiltCommand_SetFlag(t *testing.T) {
 	bc.SetFlag("name", "staging")
 	assert.Equal(t, "staging", bc.FlagValues["name"])
 
-	// Empty string clears the flag.
+	// Explicit empty string is preserved so callers can pass --name ''.
 	bc.SetFlag("name", "")
-	_, ok := bc.FlagValues["name"]
+	val, ok := bc.FlagValues["name"]
+	assert.True(t, ok)
+	assert.Equal(t, "", val)
+	assert.Equal(t, []string{"run", "deploy", "--name", ""}, bc.ToArgs())
+	assert.Equal(t, "mycli run deploy --name ''", bc.String())
+
+	// UnsetFlag clears the flag so it is omitted.
+	bc.UnsetFlag("name")
+	_, ok = bc.FlagValues["name"]
 	assert.False(t, ok)
+	assert.Equal(t, []string{"run", "deploy"}, bc.ToArgs())
 }
 
 func TestBuiltCommand_ToArgs_Path(t *testing.T) {
@@ -145,11 +155,172 @@ func TestBuiltCommand_String(t *testing.T) {
 	assert.Equal(t, "mycli run deploy --name prod", bc.String())
 }
 
+func TestBuiltCommand_ToArgs_BoolDefaultTrue(t *testing.T) {
+	tests := []struct {
+		name      string
+		shorthand string
+		val       string
+		wantArgs  []string
+	}{
+		{"long toggled off", "", "false", []string{"run", "deploy", "--color=false"}},
+		{"short toggled off", "c", "false", []string{"run", "deploy", "-c=false"}},
+		{"true matches default and is omitted", "c", "true", []string{"run", "deploy"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := leafNode(tree.FlagInfo{
+				Name:      "color",
+				Shorthand: tt.shorthand,
+				Type:      "bool",
+				DefValue:  "true",
+			})
+			bc := builder.NewBuiltCommand(node)
+			bc.SetFlag("color", tt.val)
+			assert.Equal(t, tt.wantArgs, bc.ToArgs())
+		})
+	}
+}
+
+func TestBuiltCommand_ToArgs_CountFlag(t *testing.T) {
+	tests := []struct {
+		name      string
+		shorthand string
+		val       string
+		wantArgs  []string
+	}{
+		{"short count 1", "v", "1", []string{"run", "deploy", "-v"}},
+		{"short count 2", "v", "2", []string{"run", "deploy", "-vv"}},
+		{"short count 3", "v", "3", []string{"run", "deploy", "-vvv"}},
+		{"short count 4", "v", "4", []string{"run", "deploy", "-vvvv"}},
+		{"short count 5 uses assignment", "v", "5", []string{"run", "deploy", "-v=5"}},
+		{"long count 1", "", "1", []string{"run", "deploy", "--verbose"}},
+		{"long count 3 uses assignment", "", "3", []string{"run", "deploy", "--verbose=3"}},
+		{"zero omitted", "v", "0", []string{"run", "deploy"}},
+		{"invalid omitted", "v", "abc", []string{"run", "deploy"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := leafNode(tree.FlagInfo{
+				Name:      "verbose",
+				Shorthand: tt.shorthand,
+				Type:      "count",
+			})
+			bc := builder.NewBuiltCommand(node)
+			bc.SetFlag("verbose", tt.val)
+			assert.Equal(t, tt.wantArgs, bc.ToArgs())
+		})
+	}
+}
+
+func TestBuiltCommand_ToArgs_NoOptDefVal(t *testing.T) {
+	node := leafNode(
+		tree.FlagInfo{Name: "format", Shorthand: "f", Type: "string", NoOptDefVal: "json"},
+		tree.FlagInfo{Name: "empty-opt", Shorthand: "e", Type: "string", NoOptDefVal: "auto"},
+	)
+	bc := builder.NewBuiltCommand(node)
+	bc.SetFlag("format", "yaml")
+	bc.SetFlag("empty-opt", "")
+	assert.Equal(t, []string{"run", "deploy", "-f=yaml", "--empty-opt="}, bc.ToArgs())
+}
+
 func TestBuiltCommand_String_QuotesValuesWithSpaces(t *testing.T) {
 	node := leafNode(tree.FlagInfo{Name: "msg", Type: "string"})
 	bc := builder.NewBuiltCommand(node)
 	bc.SetFlag("msg", "hello world")
-	assert.Equal(t, `mycli run deploy --msg "hello world"`, bc.String())
+	assert.Equal(t, `mycli run deploy --msg 'hello world'`, bc.String())
+}
+
+func TestBuiltCommand_String_POSIXShellQuoting(t *testing.T) {
+	tests := []struct {
+		name string
+		val  string
+		want string
+	}{
+		{"plain word", "prod", "mycli run deploy --msg prod"},
+		{"safe punctuation", "user@host:8080/a,b=1+2%._-", "mycli run deploy --msg user@host:8080/a,b=1+2%._-"},
+		{"leading equals", "=ls", "mycli run deploy --msg '=ls'"},
+		{"empty string", "", "mycli run deploy --msg ''"},
+		{"spaces", "hello world", "mycli run deploy --msg 'hello world'"},
+		{"single quote", "it's fine", `mycli run deploy --msg 'it'\''s fine'`},
+		{"dollar expansion", "$HOME", "mycli run deploy --msg '$HOME'"},
+		{"command substitution", "$(whoami)", "mycli run deploy --msg '$(whoami)'"},
+		{"backticks", "`id`", "mycli run deploy --msg '`id`'"},
+		{"glob star", "*.go", "mycli run deploy --msg '*.go'"},
+		{"glob question", "file?.txt", "mycli run deploy --msg 'file?.txt'"},
+		{"semicolon injection", "a; rm -rf /", "mycli run deploy --msg 'a; rm -rf /'"},
+		{"pipe and redirect", "a|b>c", "mycli run deploy --msg 'a|b>c'"},
+		{"tilde", "~/config", "mycli run deploy --msg '~/config'"},
+		{"hash comment", "#tag", "mycli run deploy --msg '#tag'"},
+		{"bang history", "hello!", "mycli run deploy --msg 'hello!'"},
+		{"double quotes", `say "hi"`, `mycli run deploy --msg 'say "hi"'`},
+		{"backslash", `a\b`, `mycli run deploy --msg 'a\b'`},
+		{"newline", "line1\nline2", "mycli run deploy --msg 'line1\nline2'"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node := leafNode(tree.FlagInfo{Name: "msg", Type: "string"})
+			bc := builder.NewBuiltCommand(node)
+			bc.SetFlag("msg", tt.val)
+			assert.Equal(t, tt.want, bc.String())
+		})
+	}
+}
+
+func TestBuiltCommand_ToArgs_RoundTripWithCobraPflag(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	deploy := &cobra.Command{
+		Use:  "deploy",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	deploy.Flags().CountP("verbose", "v", "verbosity")
+	deploy.Flags().Count("level", "long-only count")
+	deploy.Flags().BoolP("color", "c", true, "enable color")
+	deploy.Flags().Bool("dry-run", false, "dry run")
+	deploy.Flags().String("prefix", "default", "prefix")
+	deploy.Flags().StringP("output", "o", "", "output format")
+	deploy.Flags().Lookup("output").NoOptDefVal = "json"
+	root.AddCommand(deploy)
+
+	treeRoot := tree.BuildTree(root, tree.BuildOptions{})
+	require.Len(t, treeRoot.Children, 1)
+	bc := builder.NewBuiltCommand(treeRoot.Children[0])
+	bc.SetFlag("verbose", "3")
+	bc.SetFlag("level", "2")
+	bc.SetFlag("color", "false")
+	bc.SetFlag("dry-run", "true")
+	bc.SetFlag("prefix", "")
+	bc.SetFlag("output", "yaml")
+
+	// Strip subcommand name ("deploy") and feed flag args straight to pflag.
+	args := bc.ToArgs()
+	require.Equal(t, "deploy", args[0])
+	require.NoError(t, deploy.ParseFlags(args[1:]))
+	assert.Empty(t, deploy.Flags().Args(), "no flag value should leak as a positional arg")
+
+	v, err := deploy.Flags().GetCount("verbose")
+	require.NoError(t, err)
+	assert.Equal(t, 3, v)
+
+	lvl, err := deploy.Flags().GetCount("level")
+	require.NoError(t, err)
+	assert.Equal(t, 2, lvl)
+
+	color, err := deploy.Flags().GetBool("color")
+	require.NoError(t, err)
+	assert.False(t, color)
+
+	dryRun, err := deploy.Flags().GetBool("dry-run")
+	require.NoError(t, err)
+	assert.True(t, dryRun)
+
+	prefix, err := deploy.Flags().GetString("prefix")
+	require.NoError(t, err)
+	assert.Equal(t, "", prefix)
+	assert.True(t, deploy.Flags().Changed("prefix"))
+
+	output, err := deploy.Flags().GetString("output")
+	require.NoError(t, err)
+	assert.Equal(t, "yaml", output)
 }
 
 func TestBuiltCommand_UnsetRequiredFlags(t *testing.T) {

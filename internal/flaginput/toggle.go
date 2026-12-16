@@ -29,11 +29,21 @@ func (t *Toggle) Value() string {
 	if t.value {
 		return "true"
 	}
+	if t.flag.DefValue == "true" {
+		return "false"
+	}
 	return ""
 }
 
 func (t *Toggle) SetValue(v string) FlagInput {
-	t.value = (v == "true")
+	switch v {
+	case "true":
+		t.value = true
+	case "false":
+		t.value = false
+	default:
+		t.value = t.flag.DefValue == "true"
+	}
 	return t
 }
 

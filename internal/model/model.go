@@ -75,6 +75,7 @@ type Options struct {
 func New(root *cobra.Command, opts Options) Model {
 	treeRoot := tree.BuildTree(root, tree.BuildOptions{
 		ShowHidden:   opts.ShowHidden,
+		BinaryName:   opts.BinaryName,
 		ExcludeNames: []string{"explore"},
 	})
 	th := opts.Theme
@@ -223,7 +224,11 @@ func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "enter", "tab":
 		fi := m.flagInputs[m.flagCursor].Blur()
 		m.flagInputs[m.flagCursor] = fi
-		m.built.SetFlag(fi.Flag().Name, fi.Value())
+		if fi.Value() == "" {
+			m.built.UnsetFlag(fi.Flag().Name)
+		} else {
+			m.built.SetFlag(fi.Flag().Name, fi.Value())
+		}
 		m.editing = false
 	case "esc":
 		fi := m.flagInputs[m.flagCursor]
@@ -414,12 +419,19 @@ func (m Model) zoneActive(z int) bool {
 func (m *Model) toggleBool(idx int) {
 	fi := m.flagInputs[idx]
 	if fi.Value() == "true" {
-		fi = fi.SetValue("")
+		fi = fi.SetValue("false")
 	} else {
 		fi = fi.SetValue("true")
 	}
 	m.flagInputs[idx] = fi
-	m.built.SetFlag(fi.Flag().Name, fi.Value())
+
+	f := fi.Flag()
+	if (f.DefValue == "true" && fi.Value() == "true") ||
+		(f.DefValue != "true" && fi.Value() != "true") {
+		m.built.UnsetFlag(f.Name)
+	} else {
+		m.built.SetFlag(f.Name, fi.Value())
+	}
 }
 
 func (m *Model) scrollFlags() {
