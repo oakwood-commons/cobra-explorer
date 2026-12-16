@@ -13,7 +13,7 @@ An interactive TUI for any [Cobra](https://github.com/spf13/cobra)-based CLI app
 
 - **Command tree navigation** — Browse all commands and subcommands (including deprecated commands with strikethrough and notices) in an interactive tree
 - **Flag discovery** — See all flags with types, defaults, required/inherited badges, flag-group rules, and descriptions
-- **Command builder** — Assemble commands visually with type-aware, validated flag inputs (using each flag's shorthand form when available) and live flag-group validation
+- **Command builder** — Assemble commands visually with type-aware, validated flag inputs (using each flag's shorthand form when available), positional argument inputs (`cmd.Use` placeholders, `ValidArgs`, and `cmd.Args` validation), and live flag-group validation
 - **Clipboard copy** — Copy the assembled command string to your clipboard
 - **Zero-config integration** — Add to any Cobra CLI with a single line of code
 
@@ -217,11 +217,11 @@ only the focused zone responds to arrow keys and `Enter`.
 | `Enter` | Tree | Select a runnable command (or expand a group) |
 | `Home` / `End` | Tree | Jump to first / last command |
 | `↑`/`k`, `↓`/`j` | Description | Scroll the description text |
-| `↑`/`k`, `↓`/`j` | Flags | Move between flags |
+| `↑`/`k`, `↓`/`j` | Flags / Args | Move between positional arguments and flags |
 | `Space` | Flag (bool) | Toggle the flag |
-| `Enter` | Flag | Toggle a bool, or start editing a value flag |
-| `Enter` / `Tab` | Flag (editing) | Validate and commit the value (invalid typed values stay in edit mode with an inline error) |
-| `Esc` | Flag (editing) | Cancel and restore the previous value |
+| `Enter` | Flags / Args | Toggle a bool, or start editing an argument or value flag |
+| `Enter` / `Tab` | Flag / Arg (editing) | Validate and commit the value (invalid typed values stay in edit mode with an inline error) |
+| `Esc` | Flag / Arg (editing) | Cancel and restore the previous value |
 | `Enter` | Command Bar | Paste the command to the shell |
 | `c` | Command Bar | Copy the command string to the clipboard |
 | `←`/`h`, `→`/`l` | Command Bar | Scroll a long command horizontally |

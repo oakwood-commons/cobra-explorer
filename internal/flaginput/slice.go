@@ -1,7 +1,6 @@
 package flaginput
 
 import (
-	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -12,6 +11,7 @@ import (
 // SliceInput handles stringSlice and stringArray flags.
 type SliceInput struct {
 	flag    tree.FlagInfo
+	label   string // optional custom display label (used for positional args)
 	values  []string
 	buffer  string
 	cursor  int
@@ -100,11 +100,9 @@ func (s *SliceInput) Validate() error { return nil }
 func (s *SliceInput) Render(isCursor, isEditing bool, maxWidth int) string {
 	f := s.flag
 
-	var label string
-	if f.Shorthand != "" {
-		label = fmt.Sprintf("-%s, --%-16s", f.Shorthand, f.Name)
-	} else {
-		label = fmt.Sprintf("    --%-16s", f.Name)
+	label := s.label
+	if label == "" {
+		label = flagLabel(f)
 	}
 
 	var valueDisplay string

@@ -86,6 +86,49 @@ func New(f tree.FlagInfo) FlagInput {
 	}
 }
 
+// NewArg creates an input widget for a positional argument slot.
+func NewArg(arg tree.ArgInfo) FlagInput {
+	fi := tree.FlagInfo{
+		Name:        arg.Name,
+		Type:        "string",
+		Required:    arg.Required,
+		ValidValues: arg.ValidValues,
+	}
+	lbl := argLabel(arg)
+	switch {
+	case arg.Variadic:
+		fi.Type = "stringSlice"
+		return &SliceInput{flag: fi, label: lbl}
+	case len(arg.ValidValues) > 0:
+		return &Choice{flag: fi, options: arg.ValidValues, selected: -1, label: lbl}
+	default:
+		return &TextInput{flag: fi, label: lbl}
+	}
+}
+
+func flagLabel(f tree.FlagInfo) string {
+	if f.Shorthand != "" {
+		return fmt.Sprintf("-%s, --%-16s", f.Shorthand, f.Name)
+	}
+	return fmt.Sprintf("    --%-16s", f.Name)
+}
+
+func argLabel(arg tree.ArgInfo) string {
+	tok := arg.Raw
+	if tok == "" {
+		name := arg.Name
+		if arg.Variadic {
+			name += "..."
+		}
+		if arg.Required {
+			tok = "<" + name + ">"
+		} else {
+			tok = "[" + name + "]"
+		}
+	}
+	return fmt.Sprintf("    %-18s", tok)
+}
+
 // ValidateInt checks if a string is a valid signed 64-bit integer.
 func ValidateInt(v string) error {
 	return ValidateIntBitSize(64)(v)

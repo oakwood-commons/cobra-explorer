@@ -259,3 +259,128 @@ func TestBuildTree_UseLine(t *testing.T) {
 	assert.Equal(t, "mycli set [key] [value] [flags]", byName["set"].UseLine)
 	assert.Equal(t, "mycli version", byName["version"].UseLine)
 }
+
+func TestBuildTree_PositionalArgs(t *testing.T) {
+	t.Run("parses Use placeholders with ExactArgs", func(t *testing.T) {
+		root := &cobra.Command{Use: "demo"}
+		setCmd := &cobra.Command{
+			Use:  "set [key] [value]",
+			Args: cobra.ExactArgs(2),
+			RunE: func(_ *cobra.Command, _ []string) error { return nil },
+		}
+		root.AddCommand(setCmd)
+
+		node := tree.BuildTree(root, tree.BuildOptions{})
+		require.Len(t, node.Children, 1)
+		ch := node.Children[0]
+		require.Len(t, ch.Args, 2)
+		assert.Equal(t, tree.ArgInfo{Name: "key", Raw: "[key]"}, ch.Args[0])
+		assert.Equal(t, tree.ArgInfo{Name: "value", Raw: "[value]"}, ch.Args[1])
+		require.NotNil(t, ch.ArgsValidator)
+		assert.Error(t, ch.ArgsValidator(nil))
+		assert.NoError(t, ch.ArgsValidator([]string{"a", "b"}))
+	})
+
+	t.Run("parses required, variadic, and skips flags/multi-word options/separator tokens", func(t *testing.T) {
+		root := &cobra.Command{Use: "demo"}
+		cmd := &cobra.Command{
+			Use:  "run [global flags] <target> [command options] [--] <files...> [extra]...",
+			RunE: func(_ *cobra.Command, _ []string) error { return nil },
+		}
+		root.AddCommand(cmd)
+
+		node := tree.BuildTree(root, tree.BuildOptions{})
+		ch := node.Children[0]
+		require.Len(t, ch.Args, 3)
+		assert.Equal(t, tree.ArgInfo{Name: "target", Raw: "<target>", Required: true}, ch.Args[0])
+		assert.Equal(t, tree.ArgInfo{Name: "files", Raw: "<files...>", Required: true, Variadic: true}, ch.Args[1])
+		assert.Equal(t, tree.ArgInfo{Name: "extra", Raw: "[extra]...", Variadic: true}, ch.Args[2])
+	})
+
+	t.Run("ValidArgs attaches only to first slot on multi-slot Use", func(t *testing.T) {
+		root := &cobra.Command{Use: "demo"}
+		setCmd := &cobra.Command{
+			Use:       "set [key] [value]",
+			ValidArgs: []string{"host", "port"},
+			RunE:      func(_ *cobra.Command, _ []string) error { return nil },
+		}
+		root.AddCommand(setCmd)
+
+		node := tree.BuildTree(root, tree.BuildOptions{})
+		ch := node.Children[0]
+		require.Len(t, ch.Args, 2)
+		assert.Equal(t, []string{"host", "port"}, ch.Args[0].ValidValues)
+		assert.Empty(t, ch.Args[1].ValidValues, "second positional slot must stay free text")
+	})
+
+	t.Run("cleans ValidArgs descriptions and synthesizes slot when Use has none", func(t *testing.T) {
+		root := &cobra.Command{Use: "demo"}
+		comp := &cobra.Command{
+			Use:       "completion",
+			ValidArgs: []string{"bash\tBash shell", "zsh\tZsh shell", "bash\tdup"},
+			Args:      cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
+			RunE:      func(_ *cobra.Command, _ []string) error { return nil },
+		}
+		root.AddCommand(comp)
+
+		node := tree.BuildTree(root, tree.BuildOptions{})
+		ch := node.Children[0]
+		require.Len(t, ch.Args, 1)
+		assert.Equal(t, "arg", ch.Args[0].Name)
+		assert.Equal(t, []string{"bash", "zsh"}, ch.Args[0].ValidValues)
+	})
+
+	t.Run("NoArgs suppresses arg slots", func(t *testing.T) {
+		root := &cobra.Command{Use: "demo"}
+		cmd := &cobra.Command{
+			Use:  "status",
+			Args: cobra.NoArgs,
+			RunE: func(_ *cobra.Command, _ []string) error { return nil },
+		}
+		root.AddCommand(cmd)
+
+		node := tree.BuildTree(root, tree.BuildOptions{})
+		ch := node.Children[0]
+		assert.Empty(t, ch.Args)
+		assert.False(t, ch.AcceptsArbitraryArgs)
+		require.NotNil(t, ch.ArgsValidator)
+		assert.NoError(t, ch.ArgsValidator(nil))
+		assert.Error(t, ch.ArgsValidator([]string{"extra"}))
+	})
+
+	t.Run("ArbitraryArgs sets AcceptsArbitraryArgs", func(t *testing.T) {
+		root := &cobra.Command{Use: "demo"}
+		cmd := &cobra.Command{
+			Use:  "exec",
+			Args: cobra.ArbitraryArgs,
+			RunE: func(_ *cobra.Command, _ []string) error { return nil },
+		}
+		root.AddCommand(cmd)
+
+		node := tree.BuildTree(root, tree.BuildOptions{})
+		ch := node.Children[0]
+		assert.Empty(t, ch.Args)
+		assert.True(t, ch.AcceptsArbitraryArgs)
+	})
+
+	t.Run("panicking custom Args validator does not run at build time and returns error on panic", func(t *testing.T) {
+		called := false
+		root := &cobra.Command{Use: "demo"}
+		cmd := &cobra.Command{
+			Use: "custom <x>",
+			Args: func(_ *cobra.Command, _ []string) error {
+				called = true
+				panic("not initialized")
+			},
+			RunE: func(_ *cobra.Command, _ []string) error { return nil },
+		}
+		root.AddCommand(cmd)
+
+		node := tree.BuildTree(root, tree.BuildOptions{})
+		assert.False(t, called, "BuildTree must not invoke cmd.Args eagerly")
+		require.NotNil(t, node.Children[0].ArgsValidator)
+		err := node.Children[0].ArgsValidator([]string{"a"})
+		assert.ErrorIs(t, err, tree.ErrArgsValidatorPanicked)
+		assert.True(t, called)
+	})
+}

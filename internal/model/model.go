@@ -1,6 +1,8 @@
 package model
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 
 	"charm.land/bubbles/v2/viewport"
@@ -42,6 +44,10 @@ type Model struct {
 
 	// Current command state.
 	built       *builder.BuiltCommand
+	argSpecs    []tree.ArgInfo
+	argInputs   []flaginput.FlagInput
+	argValues   []string
+	argsErr     error // cached BuiltCommand.ArgsError() so View() does not re-invoke cmd.Args per frame
 	flagInputs  []flaginput.FlagInput
 	flagCursor  int
 	flagScroll  int
@@ -159,7 +165,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tree.CommandSelectedMsg:
 		m.selectNode(msg.Node)
-		if len(m.flagInputs) > 0 {
+		if m.totalInputs() > 0 {
 			m.zone = ZoneFlags
 		} else {
 			m.zone = ZoneCommand
@@ -196,12 +202,13 @@ func (m Model) handleDesc(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleFlags(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	if len(m.flagInputs) == 0 {
+	total := m.totalInputs()
+	if total == 0 {
 		return m, nil
 	}
 	switch msg.String() {
 	case "j", "down":
-		if m.flagCursor < len(m.flagInputs)-1 {
+		if m.flagCursor < total-1 {
 			m.flagCursor++
 			m.scrollFlags()
 		}
@@ -211,51 +218,56 @@ func (m Model) handleFlags(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.scrollFlags()
 		}
 	case "enter":
-		fi := m.flagInputs[m.flagCursor]
-		if fi.Flag().Type == "bool" {
-			m.toggleBool(m.flagCursor)
+		fi, argIdx := m.inputAt(m.flagCursor)
+		if argIdx < 0 && fi.Flag().Type == "bool" {
+			m.toggleBool(m.flagCursor - len(m.argInputs))
 		} else {
 			m.editing = true
-			m.flagInputs[m.flagCursor] = fi.Focus()
+			m.setInputAt(m.flagCursor, fi.Focus())
 		}
 	case "space":
-		if m.flagInputs[m.flagCursor].Flag().Type == "bool" {
-			m.toggleBool(m.flagCursor)
+		fi, argIdx := m.inputAt(m.flagCursor)
+		if argIdx < 0 && fi.Flag().Type == "bool" {
+			m.toggleBool(m.flagCursor - len(m.argInputs))
 		}
 	}
 	return m, nil
 }
 
 func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	fi, argIdx := m.inputAt(m.flagCursor)
 	switch msg.String() {
 	case "enter", "tab":
-		fi := m.flagInputs[m.flagCursor]
 		if err := fi.Validate(); err != nil {
 			m.editErr = err.Error()
 			return m, nil
 		}
 		fi = fi.Blur()
-		m.flagInputs[m.flagCursor] = fi
-		if fi.Value() == "" {
+		m.setInputAt(m.flagCursor, fi)
+		switch {
+		case argIdx >= 0:
+			m.argValues[argIdx] = fi.Value()
+			m.syncArgs()
+		case fi.Value() == "":
 			m.built.UnsetFlag(fi.Flag().Name)
-		} else {
+		default:
 			m.built.SetFlag(fi.Flag().Name, fi.Value())
 		}
 		m.editing = false
 		m.editErr = ""
 	case "esc":
-		fi := m.flagInputs[m.flagCursor]
 		oldVal := ""
-		if m.built != nil {
+		if argIdx >= 0 {
+			oldVal = m.argValues[argIdx]
+		} else if m.built != nil {
 			oldVal = m.built.FlagValues[fi.Flag().Name]
 		}
-		m.flagInputs[m.flagCursor] = fi.Blur().SetValue(oldVal)
+		m.setInputAt(m.flagCursor, fi.Blur().SetValue(oldVal))
 		m.editing = false
 		m.editErr = ""
 	default:
-		fi := m.flagInputs[m.flagCursor]
 		fi = fi.HandleKey(msg)
-		m.flagInputs[m.flagCursor] = fi
+		m.setInputAt(m.flagCursor, fi)
 		// Once a validation error is showing, keep it synced to the live
 		// buffer so non-editing keys (arrows) don't hide it and fixing the
 		// input clears it immediately.
@@ -339,9 +351,17 @@ func (m *Model) selectNode(node *tree.CommandNode) {
 	m.descContent = m.buildDescription(node)
 	if node.Runnable {
 		m.built = builder.NewBuiltCommand(node)
+		m.argSpecs = buildArgSpecs(node)
+		m.argInputs = createArgInputs(m.argSpecs)
+		m.argValues = make([]string, len(m.argSpecs))
+		m.argsErr = m.built.ArgsError()
 		m.flagInputs = createFlagInputs(node)
 	} else {
 		m.built = nil
+		m.argSpecs = nil
+		m.argInputs = nil
+		m.argValues = nil
+		m.argsErr = nil
 		m.flagInputs = nil
 	}
 	m.flagCursor = 0
@@ -385,7 +405,7 @@ func (m *Model) reflow() {
 	// 3. Compute layout with actual wrapped line count.
 	hints := layout.ContentHints{
 		DescContentRows: m.descVP.TotalLineCount(),
-		FlagContentRows: len(m.flagInputs),
+		FlagContentRows: m.totalInputs(),
 	}
 	m.ly = layout.Calculate(m.width, m.height, hints)
 
@@ -408,7 +428,7 @@ func (m *Model) recomputeZones() {
 	if m.descVP.TotalLineCount() > m.descVP.Height() {
 		m.zones = append(m.zones, ZoneDesc)
 	}
-	if len(m.flagInputs) > 0 {
+	if m.totalInputs() > 0 {
 		m.zones = append(m.zones, ZoneFlags)
 	}
 	if m.built != nil {
@@ -535,7 +555,7 @@ func (m Model) View() tea.View {
 		m.descTitle()+"\n"+m.descBody())
 
 	flagsPanel := m.borderedPanel(m.zone == ZoneFlags, m.ly.FlagsInnerW, m.ly.FlagsInnerH,
-		m.theme.Subheading.Render("Flags")+"\n"+m.flagsBody())
+		m.theme.Subheading.Render(m.inputsPanelTitle())+"\n"+m.flagsBody())
 
 	right := lipgloss.JoinVertical(lipgloss.Left, descPanel, flagsPanel)
 	body := lipgloss.JoinHorizontal(lipgloss.Top, treePanel, right)
@@ -585,9 +605,13 @@ func (m Model) borderedPanel(focused bool, w, h int, content string) string {
 }
 
 func (m Model) descTitle() string {
-	// Show flag name when flags zone is focused.
-	if m.zone == ZoneFlags && len(m.flagInputs) > 0 {
-		f := m.flagInputs[m.flagCursor].Flag()
+	// Show focused argument or flag name when the inputs zone is focused.
+	if m.zone == ZoneFlags && m.totalInputs() > 0 {
+		fi, argIdx := m.inputAt(m.flagCursor)
+		if argIdx >= 0 {
+			return m.theme.Subheading.Render("arg: " + m.argSpecs[argIdx].Name)
+		}
+		f := fi.Flag()
 		title := "--" + f.Name
 		if f.Shorthand != "" {
 			title = "-" + f.Shorthand + ", " + title
@@ -602,11 +626,35 @@ func (m Model) descTitle() string {
 }
 
 func (m Model) descBodyContent() string {
-	// When flags zone is focused, show flag details instead of command description.
-	if m.zone == ZoneFlags && len(m.flagInputs) > 0 {
-		return m.buildFlagDetail(m.flagInputs[m.flagCursor].Flag())
+	// When inputs zone is focused, show argument or flag details instead of command description.
+	if m.zone == ZoneFlags && m.totalInputs() > 0 {
+		fi, argIdx := m.inputAt(m.flagCursor)
+		if argIdx >= 0 {
+			return m.buildArgDetail(argIdx, m.argSpecs[argIdx])
+		}
+		return m.buildFlagDetail(fi.Flag())
 	}
 	return ""
+}
+
+func (m Model) buildArgDetail(idx int, arg tree.ArgInfo) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Positional argument #%d\n\n", idx+1)
+	if arg.Required {
+		sb.WriteString("Required: yes\n")
+	} else {
+		sb.WriteString("Required: optional (unless required by command args validator)\n")
+	}
+	if arg.Variadic {
+		sb.WriteString("Variadic: yes (comma-separated values; individual values cannot contain commas)\n")
+	}
+	if len(arg.ValidValues) > 0 {
+		sb.WriteString("\nValid values:\n")
+		for _, v := range arg.ValidValues {
+			sb.WriteString("  - " + v + "\n")
+		}
+	}
+	return sb.String()
 }
 
 func (m Model) buildFlagDetail(f tree.FlagInfo) string {
@@ -691,8 +739,22 @@ func (m Model) descBody() string {
 	return content
 }
 
+func (m Model) inputsPanelTitle() string {
+	hasArgs := len(m.argInputs) > 0
+	hasFlags := len(m.flagInputs) > 0
+	switch {
+	case hasArgs && hasFlags:
+		return "Arguments & Flags"
+	case hasArgs:
+		return "Arguments"
+	default:
+		return "Flags"
+	}
+}
+
 func (m Model) flagsBody() string {
-	if len(m.flagInputs) == 0 {
+	total := m.totalInputs()
+	if total == 0 {
 		if m.built == nil {
 			return m.theme.Dim.Render("  Select a runnable command")
 		}
@@ -704,24 +766,24 @@ func (m Model) flagsBody() string {
 		vis = 1
 	}
 	end := m.flagScroll + vis
-	if end > len(m.flagInputs) {
-		end = len(m.flagInputs)
+	if end > total {
+		end = total
 	}
 
 	var sb strings.Builder
 	for i := m.flagScroll; i < end; i++ {
-		fi := m.flagInputs[i]
+		fi, _ := m.inputAt(i)
 		cur := i == m.flagCursor && m.zone == ZoneFlags
 		edit := m.editing && cur
 		sb.WriteString("  " + fi.Render(cur, edit, m.ly.FlagsInnerW-3) + "\n")
 	}
 
 	content := sb.String()
-	if len(m.flagInputs) > vis {
+	if total > vis {
 		// Pad content to fill panel width minus scrollbar column so bar is at far right.
 		colW := m.ly.FlagsInnerW - 1
 		content = m.theme.Body.Width(colW).Render(content)
-		bar := scrollbar.Render(vis, len(m.flagInputs), m.flagScroll,
+		bar := scrollbar.Render(vis, total, m.flagScroll,
 			m.theme.Scrollbar)
 		content = lipgloss.JoinHorizontal(lipgloss.Top, content, bar)
 	}
@@ -785,6 +847,11 @@ func (m Model) builtCmdParts() (plain, styled string) {
 		s := "[" + strings.Join(groupErrs, "; ") + "]"
 		plain += "  " + s
 		styled += "  " + m.theme.Error.Render(s)
+	}
+	if m.argsErr != nil {
+		s := "[args: " + m.argsErr.Error() + "]"
+		plain += "  " + s
+		styled += "  " + m.theme.Warning.Render(s)
 	}
 	return plain, styled
 }
@@ -867,4 +934,91 @@ func createFlagInputs(node *tree.CommandNode) []flaginput.FlagInput {
 		inputs = append(inputs, flaginput.New(f))
 	}
 	return inputs
+}
+
+func buildArgSpecs(node *tree.CommandNode) []tree.ArgInfo {
+	if len(node.Args) > 0 {
+		return node.Args
+	}
+	if node.AcceptsArbitraryArgs {
+		return []tree.ArgInfo{{Name: "args", Raw: "[args...]", Variadic: true}}
+	}
+	// Lazily check if a command with no Use placeholders requires positional
+	// args via its Cobra Args validator (e.g. ExactArgs(2) with plain Use).
+	// Ignore panicked validators so we don't synthesize a spurious slot.
+	if node.ArgsValidator != nil {
+		if err := node.ArgsValidator(nil); err != nil && !errors.Is(err, tree.ErrArgsValidatorPanicked) {
+			return []tree.ArgInfo{{Name: "args", Raw: "<args...>", Required: true, Variadic: true}}
+		}
+	}
+	return nil
+}
+
+func createArgInputs(specs []tree.ArgInfo) []flaginput.FlagInput {
+	if len(specs) == 0 {
+		return nil
+	}
+	inputs := make([]flaginput.FlagInput, 0, len(specs))
+	for _, a := range specs {
+		inputs = append(inputs, flaginput.NewArg(a))
+	}
+	return inputs
+}
+
+func (m Model) totalInputs() int {
+	return len(m.argInputs) + len(m.flagInputs)
+}
+
+func (m Model) inputAt(idx int) (fi flaginput.FlagInput, argIdx int) {
+	if idx < len(m.argInputs) {
+		return m.argInputs[idx], idx
+	}
+	return m.flagInputs[idx-len(m.argInputs)], -1
+}
+
+func (m *Model) setInputAt(idx int, fi flaginput.FlagInput) {
+	if idx < len(m.argInputs) {
+		m.argInputs[idx] = fi
+		return
+	}
+	m.flagInputs[idx-len(m.argInputs)] = fi
+}
+
+func (m *Model) syncArgs() {
+	if m.built == nil {
+		return
+	}
+	var args []string
+	var firstEmptyIdx = -1
+	var slotErr error
+
+	for i, spec := range m.argSpecs {
+		val := m.argValues[i]
+		var slotItems []string
+		if val != "" {
+			if spec.Variadic {
+				for _, item := range strings.Split(val, ",") {
+					item = strings.TrimSpace(item)
+					if item != "" {
+						slotItems = append(slotItems, item)
+					}
+				}
+			} else {
+				slotItems = []string{val}
+			}
+		}
+		if len(slotItems) == 0 {
+			if firstEmptyIdx < 0 {
+				firstEmptyIdx = i
+			}
+			continue
+		}
+		if firstEmptyIdx >= 0 && slotErr == nil {
+			slotErr = fmt.Errorf("%s must be set before %s", m.argSpecs[firstEmptyIdx].Name, spec.Name)
+		}
+		args = append(args, slotItems...)
+	}
+	m.built.Args = args
+	m.built.ArgSlotError = slotErr
+	m.argsErr = m.built.ArgsError()
 }

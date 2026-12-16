@@ -1,8 +1,6 @@
 package flaginput
 
 import (
-	"fmt"
-
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
@@ -11,6 +9,7 @@ import (
 // Choice handles flags with a fixed set of valid values.
 type Choice struct {
 	flag     tree.FlagInfo
+	label    string // optional custom display label (used for positional args)
 	options  []string
 	selected int // index into options; -1 = none selected
 	focused  bool
@@ -77,11 +76,9 @@ func (c *Choice) Validate() error { return nil }
 func (c *Choice) Render(isCursor, isEditing bool, maxWidth int) string {
 	f := c.flag
 
-	var label string
-	if f.Shorthand != "" {
-		label = fmt.Sprintf("-%s, --%-16s", f.Shorthand, f.Name)
-	} else {
-		label = fmt.Sprintf("    --%-16s", f.Name)
+	label := c.label
+	if label == "" {
+		label = flagLabel(f)
 	}
 
 	val := c.Value()

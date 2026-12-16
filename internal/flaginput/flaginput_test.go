@@ -550,3 +550,34 @@ func TestSlice_CursorMovement(t *testing.T) {
 	fi = fi.Blur()
 	assert.Equal(t, "abXc", fi.Value())
 }
+
+func TestNewArg_DispatchAndRender(t *testing.T) {
+	t.Run("text positional arg renders without double dash", func(t *testing.T) {
+		fi := flaginput.NewArg(tree.ArgInfo{Name: "key", Raw: "[key]"})
+		fi = fi.Focus()
+		fi = typeString(fi, "theme")
+		fi = fi.Blur()
+		assert.Equal(t, "theme", fi.Value())
+		out := fi.Render(true, false, 80)
+		assert.Contains(t, out, "[key]")
+		assert.NotContains(t, out, "--key")
+		assert.Contains(t, out, "[theme]")
+	})
+
+	t.Run("valid values positional arg dispatches to Choice", func(t *testing.T) {
+		fi := flaginput.NewArg(tree.ArgInfo{Name: "shell", Raw: "<shell>", Required: true, ValidValues: []string{"bash", "zsh"}})
+		fi = fi.HandleKey(key("down"))
+		assert.Equal(t, "bash", fi.Value())
+		assert.Contains(t, fi.Render(false, false, 80), "<shell>")
+	})
+
+	t.Run("variadic positional arg dispatches to SliceInput", func(t *testing.T) {
+		fi := flaginput.NewArg(tree.ArgInfo{Name: "files", Raw: "<files...>", Required: true, Variadic: true}).Focus()
+		fi = typeString(fi, "a.go")
+		fi = fi.HandleKey(key(","))
+		fi = typeString(fi, "b.go")
+		fi = fi.Blur()
+		assert.Equal(t, "a.go,b.go", fi.Value())
+		assert.Contains(t, fi.Render(false, false, 80), "<files...>")
+	})
+}

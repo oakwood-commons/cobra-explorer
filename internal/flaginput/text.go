@@ -1,8 +1,6 @@
 package flaginput
 
 import (
-	"fmt"
-
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
@@ -12,6 +10,7 @@ import (
 type TextInput struct {
 	flag      tree.FlagInfo
 	validator Validator
+	label     string // optional custom display label (used for positional args)
 	value     string
 	buffer    string // editing buffer
 	cursor    int
@@ -98,11 +97,9 @@ func (t *TextInput) Validate() error {
 func (t *TextInput) Render(isCursor, isEditing bool, maxWidth int) string {
 	f := t.flag
 
-	var label string
-	if f.Shorthand != "" {
-		label = fmt.Sprintf("-%s, --%-16s", f.Shorthand, f.Name)
-	} else {
-		label = fmt.Sprintf("    --%-16s", f.Name)
+	label := t.label
+	if label == "" {
+		label = flagLabel(f)
 	}
 
 	var valueDisplay string

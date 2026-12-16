@@ -801,3 +801,176 @@ func TestModel_ExcludeCmdPreservesNestedExplore(t *testing.T) {
 	}
 	assert.Contains(t, m.View().Content, "explore")
 }
+
+func TestModel_PositionalArgs_ConfigSetExactArgs(t *testing.T) {
+	root := &cobra.Command{Use: "demo"}
+	setCmd := &cobra.Command{
+		Use:   "set [key] [value]",
+		Short: "Set a configuration value",
+		Args:  cobra.ExactArgs(2),
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	setCmd.Flags().BoolP("global", "g", false, "global config")
+	root.AddCommand(setCmd)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "set")})
+	m = tm.(model.Model)
+
+	view := m.View().Content
+	assert.Contains(t, view, "Arguments & Flags")
+	assert.Contains(t, view, "arg: key")
+	assert.Contains(t, view, "accepts 2 arg(s)")
+
+	// Tab to command bar: Enter must be blocked when 0 args are entered.
+	tm, _ = m.Update(key("tab"))
+	m = tm.(model.Model)
+	_, exitCmd := m.Update(key("enter"))
+	assert.Nil(t, exitCmd, "Enter must be blocked while ExactArgs(2) is unsatisfied")
+
+	// Shift+Tab back to inputs zone, edit slot 0 ("key") -> "theme".
+	tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "theme" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	// Start editing slot 1 ("value"), type "oops", cancel with Esc.
+	tm, _ = m.Update(key("j"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "oops" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+	assert.NotContains(t, m.View().Content, "oops")
+
+	// Edit slot 1 ("value") -> "hello world" and commit.
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "hello world" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	// Also toggle --global flag (row index 2) with Space.
+	tm, _ = m.Update(key("j"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key(" "))
+	m = tm.(model.Model)
+
+	// Tab to command bar and press Enter: valid command emitted with POSIX quoting.
+	tm, _ = m.Update(key("tab"))
+	m = tm.(model.Model)
+	_, exitCmd = m.Update(key("enter"))
+	require.NotNil(t, exitCmd)
+	exitMsg, ok := exitCmd().(model.ExitCommandMsg)
+	require.True(t, ok)
+	assert.Equal(t, "demo set -g theme 'hello world'", exitMsg.Command)
+}
+
+func TestModel_PositionalArgs_ValidArgsChoice(t *testing.T) {
+	root := &cobra.Command{Use: "demo"}
+	comp := &cobra.Command{
+		Use:       "completion",
+		ValidArgs: []string{"bash", "zsh"},
+		Args:      cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
+		RunE:      func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	root.AddCommand(comp)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "completion")})
+	m = tm.(model.Model)
+
+	assert.Contains(t, m.View().Content, "Arguments")
+	assert.Contains(t, m.View().Content, "bash")
+
+	// Enter edit mode on Choice, move down to "bash", commit.
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("j"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	assert.Contains(t, m.View().Content, "demo completion bash")
+}
+
+func TestModel_PositionalArgs_ExactArgsWithoutUsePlaceholders(t *testing.T) {
+	root := &cobra.Command{Use: "demo"}
+	del := &cobra.Command{
+		Use:  "delete",
+		Args: cobra.ExactArgs(2),
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	root.AddCommand(del)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "delete")})
+	m = tm.(model.Model)
+
+	// Synthesizes variadic <args...> slot even though cmd.Use had no placeholders.
+	assert.Contains(t, m.View().Content, "<args...>")
+
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "a,b" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	tm, _ = m.Update(key("tab"))
+	m = tm.(model.Model)
+	_, exitCmd := m.Update(key("enter"))
+	require.NotNil(t, exitCmd)
+	exitMsg, ok := exitCmd().(model.ExitCommandMsg)
+	require.True(t, ok)
+	assert.Equal(t, "demo delete a b", exitMsg.Command)
+}
+
+func TestModel_PositionalArgs_EmptyEarlierSlotBlocksEmit(t *testing.T) {
+	root := &cobra.Command{Use: "demo"}
+	getCmd := &cobra.Command{
+		Use:  "get [type] [name]",
+		Args: cobra.RangeArgs(1, 2),
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	root.AddCommand(getCmd)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "get")})
+	m = tm.(model.Model)
+
+	// Skip slot 0 ("type") and fill only slot 1 ("name") -> "web".
+	tm, _ = m.Update(key("j"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "web" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	assert.Contains(t, m.View().Content, "type must be set before name")
+
+	// Tab to command bar: Enter must be blocked even though len(Args) == 1 satisfies RangeArgs(1, 2).
+	tm, _ = m.Update(key("tab"))
+	m = tm.(model.Model)
+	_, exitCmd := m.Update(key("enter"))
+	assert.Nil(t, exitCmd, "Enter must be blocked when an earlier positional slot is empty")
+}

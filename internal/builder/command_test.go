@@ -448,3 +448,93 @@ func TestBuiltCommand_FlagGroupErrors(t *testing.T) {
 		assert.True(t, bc.IsValid())
 	})
 }
+
+func TestBuiltCommand_ToArgs_DashPrefixedPositionalArgs(t *testing.T) {
+	t.Run("dash-prefixed arg inserts -- separator", func(t *testing.T) {
+		root := &cobra.Command{Use: "mycli"}
+		cmd := &cobra.Command{
+			Use:  "set [key] [value]",
+			Args: cobra.ExactArgs(2),
+			RunE: func(_ *cobra.Command, _ []string) error { return nil },
+		}
+		cmd.Flags().BoolP("verbose", "v", false, "verbose")
+		root.AddCommand(cmd)
+
+		node := tree.BuildTree(root, tree.BuildOptions{}).Children[0]
+		bc := builder.NewBuiltCommand(node)
+		bc.SetFlag("verbose", "true")
+		bc.Args = []string{"-weird", "hello world"}
+
+		args := bc.ToArgs()
+		assert.Equal(t, []string{"set", "-v", "--", "-weird", "hello world"}, args)
+		assert.Equal(t, "mycli set -v -- -weird 'hello world'", bc.String())
+
+		// Round-trip through pflag: "-weird" must be parsed as a positional arg, not a flag.
+		require.NoError(t, cmd.ParseFlags(args[1:]))
+		assert.Equal(t, []string{"-weird", "hello world"}, cmd.Flags().Args())
+	})
+
+	t.Run("bare dash stdin convention does not insert --", func(t *testing.T) {
+		bc := builder.NewBuiltCommand(leafNode())
+		bc.Args = []string{"-"}
+		assert.Equal(t, []string{"run", "deploy", "-"}, bc.ToArgs())
+	})
+
+	t.Run("DisableFlagParsing skips -- separator so passthrough args stay literal", func(t *testing.T) {
+		root := &cobra.Command{Use: "mycli"}
+		wrap := &cobra.Command{
+			Use:                "exec [args...]",
+			DisableFlagParsing: true,
+			RunE:               func(_ *cobra.Command, _ []string) error { return nil },
+		}
+		root.AddCommand(wrap)
+
+		node := tree.BuildTree(root, tree.BuildOptions{}).Children[0]
+		bc := builder.NewBuiltCommand(node)
+		bc.Args = []string{"-it", "bash"}
+		assert.Equal(t, []string{"exec", "-it", "bash"}, bc.ToArgs())
+	})
+}
+
+func TestBuiltCommand_ArgsError(t *testing.T) {
+	t.Run("enforces Cobra ArgsValidator", func(t *testing.T) {
+		root := &cobra.Command{Use: "demo"}
+		setCmd := &cobra.Command{
+			Use:  "set [key] [value]",
+			Args: cobra.ExactArgs(2),
+			RunE: func(_ *cobra.Command, _ []string) error { return nil },
+		}
+		root.AddCommand(setCmd)
+
+		node := tree.BuildTree(root, tree.BuildOptions{}).Children[0]
+		bc := builder.NewBuiltCommand(node)
+		assert.Error(t, bc.ArgsError())
+		assert.False(t, bc.IsValid())
+
+		bc.Args = []string{"key1"}
+		assert.Error(t, bc.ArgsError())
+		assert.False(t, bc.IsValid())
+
+		bc.Args = []string{"key1", "val1"}
+		assert.NoError(t, bc.ArgsError())
+		assert.True(t, bc.IsValid())
+	})
+
+	t.Run("enforces angle-bracket required args when ArgsValidator is nil", func(t *testing.T) {
+		root := &cobra.Command{Use: "demo"}
+		cpCmd := &cobra.Command{
+			Use:  "cp <src> <dst>",
+			RunE: func(_ *cobra.Command, _ []string) error { return nil },
+		}
+		root.AddCommand(cpCmd)
+
+		node := tree.BuildTree(root, tree.BuildOptions{}).Children[0]
+		bc := builder.NewBuiltCommand(node)
+		assert.Error(t, bc.ArgsError())
+		assert.False(t, bc.IsValid())
+
+		bc.Args = []string{"a.txt", "b.txt"}
+		assert.NoError(t, bc.ArgsError())
+		assert.True(t, bc.IsValid())
+	})
+}

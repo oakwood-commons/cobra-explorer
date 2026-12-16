@@ -18,9 +18,10 @@ type CommandNode struct {
 	Deprecated string
 
 	// Metadata
-	Hidden   bool
-	Runnable bool // true if the command has Run or RunE set
-	GroupID  string
+	Hidden             bool
+	Runnable           bool // true if the command has Run or RunE set
+	DisableFlagParsing bool
+	GroupID            string
 
 	// Flags (local to this command)
 	Flags []FlagInfo
@@ -33,6 +34,11 @@ type CommandNode struct {
 	OneRequired       [][]string
 	MutuallyExclusive [][]string
 
+	// Positional argument metadata
+	Args                 []ArgInfo
+	ArgsValidator        func(args []string) error
+	AcceptsArbitraryArgs bool
+
 	// Hierarchy
 	Children []*CommandNode
 	Parent   *CommandNode
@@ -43,6 +49,15 @@ type CommandNode struct {
 	// Computed fields
 	Depth       int
 	TotalLeaves int
+}
+
+// ArgInfo describes a positional argument slot parsed from cmd.Use or ValidArgs.
+type ArgInfo struct {
+	Name        string   // Display name without surrounding brackets (e.g. "key", "files")
+	Raw         string   // Original token from cmd.Use (e.g. "[key]", "<files...>")
+	Required    bool     // True when declared as required (e.g. <arg>)
+	Variadic    bool     // True when declared variadic (e.g. <files...>, [args...])
+	ValidValues []string // Static allowed values from cmd.ValidArgs
 }
 
 // FlagInfo is a snapshot of a pflag.Flag, decoupled from the live flag set.

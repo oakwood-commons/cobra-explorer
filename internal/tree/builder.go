@@ -1,12 +1,19 @@
 package tree
 
 import (
+	"errors"
+	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
+
+// ErrArgsValidatorPanicked is wrapped when a host CLI's cmd.Args callback
+// panics during validation.
+var ErrArgsValidatorPanicked = errors.New("cobra-explorer: args validator panicked")
 
 // Cobra flag-group annotation keys (from github.com/spf13/cobra/flag_groups.go).
 const (
@@ -48,19 +55,20 @@ func buildNode(
 	}
 
 	node := &CommandNode{
-		Name:        name,
-		FullPath:    append([]string{}, path...),
-		Short:       cmd.Short,
-		Long:        cmd.Long,
-		Example:     cmd.Example,
-		Aliases:     cmd.Aliases,
-		Deprecated:  cmd.Deprecated,
-		Hidden:      cmd.Hidden,
-		Runnable:    cmd.Runnable(),
-		GroupID:     cmd.GroupID,
-		Annotations: cmd.Annotations,
-		Parent:      parent,
-		Depth:       depth,
+		Name:               name,
+		FullPath:           append([]string{}, path...),
+		Short:              cmd.Short,
+		Long:               cmd.Long,
+		Example:            cmd.Example,
+		Aliases:            cmd.Aliases,
+		Deprecated:         cmd.Deprecated,
+		Hidden:             cmd.Hidden,
+		Runnable:           cmd.Runnable(),
+		DisableFlagParsing: cmd.DisableFlagParsing,
+		GroupID:            cmd.GroupID,
+		Annotations:        cmd.Annotations,
+		Parent:             parent,
+		Depth:              depth,
 	}
 
 	definedFlags := make(map[string]*pflag.Flag)
@@ -95,6 +103,26 @@ func buildNode(
 	// Build usage line using FullPath (so BinaryName overrides are reflected)
 	// plus any positional argument placeholders declared in cmd.Use.
 	node.UseLine = buildUseLine(cmd, node)
+
+	// Extract positional argument metadata and validator (read-only; never
+	// invokes cmd.Args during tree construction).
+	if cmd.Args != nil {
+		node.ArgsValidator = wrapArgsValidator(cmd)
+	}
+	if !isSameFunc(cmd.Args, cobra.NoArgs) {
+		validArgs := cleanValidArgs(cmd.ValidArgs)
+		node.Args = parseUseArgs(cmd.Use, validArgs)
+		if len(node.Args) == 0 && len(validArgs) > 0 {
+			node.Args = []ArgInfo{{
+				Name:        "arg",
+				Raw:         "[arg]",
+				ValidValues: validArgs,
+			}}
+		}
+		if len(node.Args) == 0 && isSameFunc(cmd.Args, cobra.ArbitraryArgs) {
+			node.AcceptsArbitraryArgs = true
+		}
+	}
 
 	// Recurse into subcommands
 	for _, child := range cmd.Commands() {
@@ -233,4 +261,157 @@ func isExcluded(name string, excludes []string) bool {
 		}
 	}
 	return false
+}
+
+// wrapArgsValidator wraps cmd.Args in a panic-safe closure so a panicking
+// custom validator in a host CLI cannot crash the TUI and returns an error
+// instead of falsely marking invalid arguments as valid.
+func wrapArgsValidator(cmd *cobra.Command) func(args []string) error {
+	fn := cmd.Args
+	return func(args []string) (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("%w: %v", ErrArgsValidatorPanicked, r)
+			}
+		}()
+		return fn(cmd, args)
+	}
+}
+
+func isSameFunc(a, b cobra.PositionalArgs) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+}
+
+// cleanValidArgs strips optional tab-separated descriptions from Cobra's
+// ValidArgs entries and deduplicates them while preserving order.
+func cleanValidArgs(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		val, _, _ := strings.Cut(entry, "\t")
+		if val == "" {
+			continue
+		}
+		if _, dup := seen[val]; dup {
+			continue
+		}
+		seen[val] = struct{}{}
+		out = append(out, val)
+	}
+	return out
+}
+
+// parseUseArgs extracts positional argument placeholders from cmd.Use
+// (everything after the command name), ignoring flag/option placeholders
+// (such as [flags], [global flags], [options]) and "--".
+func parseUseArgs(use string, validArgs []string) []ArgInfo {
+	_, rest, ok := strings.Cut(strings.TrimSpace(use), " ")
+	if !ok {
+		return nil
+	}
+
+	var args []ArgInfo
+	for _, tok := range splitUseTokens(rest) {
+		if tok == "--" || tok == "[--]" || strings.HasPrefix(tok, "-") {
+			continue
+		}
+
+		raw := tok
+		variadic := false
+		if strings.HasSuffix(tok, "...") {
+			variadic = true
+			tok = strings.TrimSuffix(tok, "...")
+		}
+
+		required := false
+		name := tok
+		switch {
+		case strings.HasPrefix(tok, "<") && strings.HasSuffix(tok, ">") && len(tok) > 2:
+			required = true
+			name = tok[1 : len(tok)-1]
+		case strings.HasPrefix(tok, "[") && strings.HasSuffix(tok, "]") && len(tok) > 2:
+			name = tok[1 : len(tok)-1]
+		}
+
+		if strings.HasSuffix(name, "...") {
+			variadic = true
+			name = strings.TrimSuffix(name, "...")
+		}
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		lowerName := strings.ToLower(name)
+		if lowerName == "flags" || lowerName == "options" ||
+			strings.HasSuffix(lowerName, " flags") || strings.HasSuffix(lowerName, " options") {
+			continue
+		}
+
+		info := ArgInfo{
+			Name:     name,
+			Raw:      raw,
+			Required: required,
+			Variadic: variadic,
+		}
+		// Cobra's ValidArgs describes the first positional argument; attach it
+		// only to the first non-variadic slot so later slots remain free text.
+		if len(args) == 0 && len(validArgs) > 0 && !variadic {
+			info.ValidValues = validArgs
+		}
+		args = append(args, info)
+	}
+	return args
+}
+
+// splitUseTokens splits a cmd.Use argument spec into tokens while keeping
+// multi-word bracketed placeholders like "[global flags]" intact.
+func splitUseTokens(s string) []string {
+	var tokens []string
+	var cur strings.Builder
+	bracketDepth := 0
+	angleDepth := 0
+
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+		}
+	}
+
+	for _, r := range s {
+		switch r {
+		case '[':
+			bracketDepth++
+			cur.WriteRune(r)
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+			cur.WriteRune(r)
+		case '<':
+			angleDepth++
+			cur.WriteRune(r)
+		case '>':
+			if angleDepth > 0 {
+				angleDepth--
+			}
+			cur.WriteRune(r)
+		case ' ', '\t':
+			if bracketDepth == 0 && angleDepth == 0 {
+				flush()
+			} else {
+				cur.WriteRune(r)
+			}
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	flush()
+	return tokens
 }

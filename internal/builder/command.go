@@ -15,9 +15,10 @@ const maxRepeatedCountShorthand = 4
 
 // BuiltCommand holds the user's assembled command state.
 type BuiltCommand struct {
-	Node       *tree.CommandNode
-	FlagValues map[string]string
-	Args       []string
+	Node         *tree.CommandNode
+	FlagValues   map[string]string
+	Args         []string
+	ArgSlotError error // non-nil when an empty positional slot precedes a filled slot
 }
 
 // NewBuiltCommand creates a BuiltCommand for the given node with no values set.
@@ -58,8 +59,21 @@ func (bc *BuiltCommand) ToArgs() []string {
 		args = append(args, flagArgs(f, val)...)
 	}
 
-	// Positional args
-	args = append(args, bc.Args...)
+	// Positional args. Prepend "--" when any arg looks like a flag (starts
+	// with "-" and is longer than a single "-") so pflag parses it as a
+	// positional argument rather than a flag. Skip "--" when DisableFlagParsing
+	// is set, because pflag would pass "--" through literally.
+	if len(bc.Args) > 0 {
+		if !bc.Node.DisableFlagParsing {
+			for _, a := range bc.Args {
+				if len(a) > 1 && a[0] == '-' {
+					args = append(args, "--")
+					break
+				}
+			}
+		}
+		args = append(args, bc.Args...)
+	}
 
 	return args
 }
@@ -261,7 +275,32 @@ func (bc *BuiltCommand) isFlagSet(f tree.FlagInfo) bool {
 	return ok && len(flagArgs(f, val)) > 0
 }
 
-// IsValid returns true if all required flags and flag-group rules are satisfied.
+// ArgsError validates positional arguments against slot-ordering rules,
+// the command's Cobra ArgsValidator (when present), or the count of required
+// <arg> placeholders parsed from cmd.Use.
+func (bc *BuiltCommand) ArgsError() error {
+	if bc.ArgSlotError != nil {
+		return bc.ArgSlotError
+	}
+	if bc.Node.ArgsValidator != nil {
+		return bc.Node.ArgsValidator(bc.Args)
+	}
+	required := 0
+	for _, a := range bc.Node.Args {
+		if a.Required {
+			required++
+		}
+	}
+	if required > 0 && len(bc.Args) < required {
+		return fmt.Errorf("requires at least %d arg(s), received %d", required, len(bc.Args))
+	}
+	return nil
+}
+
+// IsValid returns true if all required flags, flag-group rules, and positional
+// argument constraints are satisfied.
 func (bc *BuiltCommand) IsValid() bool {
-	return len(bc.UnsetRequiredFlags()) == 0 && len(bc.FlagGroupErrors()) == 0
+	return len(bc.UnsetRequiredFlags()) == 0 &&
+		len(bc.FlagGroupErrors()) == 0 &&
+		bc.ArgsError() == nil
 }

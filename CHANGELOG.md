@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Positional argument inputs and validation: commands that declare placeholders
+  in `cmd.Use` (e.g. `set [key] [value]`, `cp <src> <dst>`, `<files...>`),
+  static `ValidArgs`, `cobra.ArbitraryArgs`, or a `cmd.Args` validator now
+  surface editable argument slots above flags, validate against `cmd.Args` /
+  required `<arg>` counts before emitting, and insert `--` automatically when a
+  positional argument starts with `-`.
+
 ### Changed
 
 - Render the Bubble Tea TUI to `stderr` instead of `stdout` so shell wrappers
