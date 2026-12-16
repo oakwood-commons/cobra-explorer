@@ -27,6 +27,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Validate typed flag inputs (`int*`, `uint*`, and `float*` with exact bit-size
+  bounds, plus `duration`) on commit; invalid values keep the field open and
+  display an inline error instead of emitting broken commands.
+- Enforce required persistent (inherited) flags in `AllFlags()` ordering and
+  required-flag validation (`MarkPersistentFlagRequired`).
+- Enforce Cobra 1.8+ flag groups (`MarkFlagsRequiredTogether`,
+  `MarkFlagsOneRequired`, `MarkFlagsMutuallyExclusive`) in the command bar and
+  display peer relationships in flag details.
+- Exclude only the explorer command itself (by pointer when created via
+  `NewCommand`, or top-level `"explore"` via `Run`) so nested subcommands named
+  `explore` remain visible and renamed explorer commands still exclude
+  themselves.
+- Display accurate command `Usage` lines (including positional argument
+  placeholders from `cmd.Use`) and show deprecated commands in the tree with
+  strikethrough and their deprecation notice.
 - Propagate `WithBinaryName` into the command tree so the tree root, details
   panel, usage text, and assembled command string all use the configured binary
   name.

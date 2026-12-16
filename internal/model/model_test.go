@@ -649,3 +649,155 @@ func TestDescZone_ScrollingDoesNotPanic(t *testing.T) {
 	}
 	assert.NotEmpty(t, m.View().Content)
 }
+
+func TestFlagEdit_InvalidValueBlocksCommitAndShowsError(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	run := &cobra.Command{
+		Use:  "serve",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	run.Flags().Uint16P("port", "p", 8080, "port to listen on")
+	root.AddCommand(run)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "serve")})
+	m = tm.(model.Model)
+
+	// Start editing --port, type an invalid value, press Enter.
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "abc" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	// Commit must be blocked: error displayed, invalid value not emitted.
+	view := m.View().Content
+	assert.Contains(t, view, "expected uint16")
+	assert.NotContains(t, view, "-p abc")
+
+	// Non-fixing keys (like arrow movement) must keep the error visible.
+	tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyLeft})
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "expected uint16")
+
+	// Esc cancels and clears the error cleanly.
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+	assert.NotContains(t, m.View().Content, "expected uint16")
+
+	// Valid integer commits cleanly.
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "9090" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "-p 9090")
+}
+
+func TestModel_FlagGroupsBlockEnterAndShowDetail(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	cmd := &cobra.Command{
+		Use:  "export",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	cmd.Flags().Bool("json", false, "json format")
+	cmd.Flags().Bool("yaml", false, "yaml format")
+	cmd.MarkFlagsMutuallyExclusive("json", "yaml")
+	root.AddCommand(cmd)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "export")})
+	m = tm.(model.Model)
+
+	// Flag detail for "json" shows mutually exclusive peer "--yaml".
+	assert.Contains(t, m.View().Content, "Mutually exclusive with: --yaml")
+
+	// Toggle both --json and --yaml on.
+	tm, _ = m.Update(key(" "))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("j"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key(" "))
+	m = tm.(model.Model)
+
+	assert.Contains(t, m.View().Content, "mutually exclusive")
+
+	// Tab to command bar and press Enter: blocked because group rule is violated.
+	tm, _ = m.Update(key("tab"))
+	m = tm.(model.Model)
+	_, exitCmd := m.Update(key("enter"))
+	assert.Nil(t, exitCmd, "Enter must be blocked while mutually exclusive flags are both set")
+}
+
+func TestModel_DeprecatedCommandShown(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	old := &cobra.Command{
+		Use:        "legacy",
+		Short:      "Old command",
+		Deprecated: "use modern instead",
+		RunE:       func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	root.AddCommand(old)
+
+	m := ready(root, model.Options{})
+	// Move down in tree to the deprecated command.
+	tm, cmd := m.Update(key("j"))
+	m = tm.(model.Model)
+	require.NotNil(t, cmd)
+	tm, _ = m.Update(cmd())
+	m = tm.(model.Model)
+
+	view := m.View().Content
+	assert.Contains(t, view, "legacy")
+	assert.Contains(t, view, "DEPRECATED: use modern instead")
+}
+
+func TestModel_UseLineShownInDetails(t *testing.T) {
+	root := &cobra.Command{Use: "demo"}
+	setCmd := &cobra.Command{
+		Use:   "set [key] [value]",
+		Short: "Set a config value",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	root.AddCommand(setCmd)
+
+	m := ready(root, model.Options{})
+	tm, cmd := m.Update(key("j"))
+	m = tm.(model.Model)
+	require.NotNil(t, cmd)
+	tm, _ = m.Update(cmd())
+	m = tm.(model.Model)
+
+	assert.Contains(t, m.View().Content, "Usage: demo set [key] [value]")
+}
+
+func TestModel_ExcludeCmdPreservesNestedExplore(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	tuiCmd := &cobra.Command{Use: "tui", Short: "Explorer"}
+	dataCmd := &cobra.Command{Use: "data", Short: "Data"}
+	nestedExplore := &cobra.Command{Use: "explore", Short: "Explore data"}
+	dataCmd.AddCommand(nestedExplore)
+	root.AddCommand(tuiCmd, dataCmd)
+
+	m := ready(root, model.Options{ExcludeCmd: tuiCmd})
+	view := m.View().Content
+	assert.NotContains(t, view, "tui")
+	assert.Contains(t, view, "data")
+
+	// Expand "data" in tree: nested "explore" must still exist.
+	tm, _ := m.Update(key("j"))
+	m = tm.(model.Model)
+	tm, cmd := m.Update(key("l"))
+	m = tm.(model.Model)
+	if cmd != nil {
+		tm, _ = m.Update(cmd())
+		m = tm.(model.Model)
+	}
+	assert.Contains(t, m.View().Content, "explore")
+}

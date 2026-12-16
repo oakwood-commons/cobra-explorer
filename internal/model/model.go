@@ -47,6 +47,7 @@ type Model struct {
 	flagScroll  int
 	cmdScroll   int
 	editing     bool
+	editErr     string
 	descContent string
 
 	// Focus.
@@ -69,15 +70,21 @@ type Options struct {
 	Theme      theme.Theme
 	ThemeSet   bool
 	ShowHidden bool
+	ExcludeCmd *cobra.Command
 }
 
 // New creates a new Model.
 func New(root *cobra.Command, opts Options) Model {
-	treeRoot := tree.BuildTree(root, tree.BuildOptions{
-		ShowHidden:   opts.ShowHidden,
-		BinaryName:   opts.BinaryName,
-		ExcludeNames: []string{"explore"},
-	})
+	buildOpts := tree.BuildOptions{
+		ShowHidden:     opts.ShowHidden,
+		ShowDeprecated: true,
+		BinaryName:     opts.BinaryName,
+		ExcludeCmd:     opts.ExcludeCmd,
+	}
+	if opts.ExcludeCmd == nil {
+		buildOpts.ExcludeTopLevelNames = []string{"explore"}
+	}
+	treeRoot := tree.BuildTree(root, buildOpts)
 	th := opts.Theme
 	if !opts.ThemeSet {
 		th = theme.Default()
@@ -222,7 +229,12 @@ func (m Model) handleFlags(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "enter", "tab":
-		fi := m.flagInputs[m.flagCursor].Blur()
+		fi := m.flagInputs[m.flagCursor]
+		if err := fi.Validate(); err != nil {
+			m.editErr = err.Error()
+			return m, nil
+		}
+		fi = fi.Blur()
 		m.flagInputs[m.flagCursor] = fi
 		if fi.Value() == "" {
 			m.built.UnsetFlag(fi.Flag().Name)
@@ -230,6 +242,7 @@ func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.built.SetFlag(fi.Flag().Name, fi.Value())
 		}
 		m.editing = false
+		m.editErr = ""
 	case "esc":
 		fi := m.flagInputs[m.flagCursor]
 		oldVal := ""
@@ -238,9 +251,21 @@ func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.flagInputs[m.flagCursor] = fi.Blur().SetValue(oldVal)
 		m.editing = false
+		m.editErr = ""
 	default:
 		fi := m.flagInputs[m.flagCursor]
-		m.flagInputs[m.flagCursor] = fi.HandleKey(msg)
+		fi = fi.HandleKey(msg)
+		m.flagInputs[m.flagCursor] = fi
+		// Once a validation error is showing, keep it synced to the live
+		// buffer so non-editing keys (arrows) don't hide it and fixing the
+		// input clears it immediately.
+		if m.editErr != "" {
+			if err := fi.Validate(); err != nil {
+				m.editErr = err.Error()
+			} else {
+				m.editErr = ""
+			}
+		}
 	}
 	return m, nil
 }
@@ -323,6 +348,7 @@ func (m *Model) selectNode(node *tree.CommandNode) {
 	m.flagScroll = 0
 	m.cmdScroll = 0
 	m.editing = false
+	m.editErr = ""
 	m.copied = false
 
 	if m.width > 0 {
@@ -459,7 +485,11 @@ func (m Model) buildDescription(node *tree.CommandNode) string {
 		sb.WriteString("DEPRECATED: " + node.Deprecated + "\n\n")
 	}
 	if node.Runnable {
-		sb.WriteString("Usage: " + node.CommandString() + " [flags]\n\n")
+		use := node.UseLine
+		if use == "" {
+			use = node.CommandString() + " [flags]"
+		}
+		sb.WriteString("Usage: " + use + "\n\n")
 	}
 	if len(node.Aliases) > 0 {
 		sb.WriteString("Aliases: " + strings.Join(node.Aliases, ", ") + "\n\n")
@@ -513,10 +543,17 @@ func (m Model) View() tea.View {
 	cmdBar := m.borderedPanel(m.zone == ZoneCommand, m.ly.CmdBarInnerW, m.ly.CmdBarInnerH,
 		m.cmdBarContent())
 
-	footer := m.theme.Dim.Width(m.width).Render("  " + m.footerHints())
+	footer := m.footerBar()
 
 	view := lipgloss.JoinVertical(lipgloss.Left, header, body, cmdBar, footer)
 	return newAltView(m.theme.Base.Width(m.width).Height(m.height).Render(view))
+}
+
+func (m Model) footerBar() string {
+	if m.zone == ZoneFlags && m.editing && m.editErr != "" {
+		return m.theme.Error.Width(m.width).MaxHeight(1).Render("  " + m.editErr + "  (fix or Esc: cancel)")
+	}
+	return m.theme.Dim.Width(m.width).Render("  " + m.footerHints())
 }
 
 // headerBar renders the title pill filled to the full terminal width so the
@@ -575,6 +612,9 @@ func (m Model) descBodyContent() string {
 func (m Model) buildFlagDetail(f tree.FlagInfo) string {
 	var sb strings.Builder
 
+	if m.editing && m.editErr != "" {
+		sb.WriteString(m.theme.Error.Render("Error: "+m.editErr) + "\n\n")
+	}
 	if f.Usage != "" {
 		sb.WriteString(f.Usage + "\n\n")
 	}
@@ -588,6 +628,11 @@ func (m Model) buildFlagDetail(f tree.FlagInfo) string {
 	if f.Inherited {
 		sb.WriteString("Inherited: yes (from parent command)\n")
 	}
+	if m.built != nil {
+		writeFlagGroupPeers(&sb, "Required together with: ", f.Name, m.built.Node.RequiredTogether)
+		writeFlagGroupPeers(&sb, "One required with: ", f.Name, m.built.Node.OneRequired)
+		writeFlagGroupPeers(&sb, "Mutually exclusive with: ", f.Name, m.built.Node.MutuallyExclusive)
+	}
 	if f.Deprecated != "" {
 		sb.WriteString("\nDEPRECATED: " + f.Deprecated + "\n")
 	}
@@ -598,6 +643,23 @@ func (m Model) buildFlagDetail(f tree.FlagInfo) string {
 		}
 	}
 	return sb.String()
+}
+
+func writeFlagGroupPeers(sb *strings.Builder, label, flagName string, groups [][]string) {
+	for _, group := range groups {
+		var peers []string
+		found := false
+		for _, member := range group {
+			if member == flagName {
+				found = true
+			} else {
+				peers = append(peers, "--"+member)
+			}
+		}
+		if found && len(peers) > 0 {
+			sb.WriteString(label + strings.Join(peers, ", ") + "\n")
+		}
+	}
 }
 
 func (m Model) treeBody() string {
@@ -718,6 +780,11 @@ func (m Model) builtCmdParts() (plain, styled string) {
 		s := "[missing: " + strings.Join(missing, ", ") + "]"
 		plain += "  " + s
 		styled += "  " + m.theme.Warning.Render(s)
+	}
+	if groupErrs := m.built.FlagGroupErrors(); len(groupErrs) > 0 {
+		s := "[" + strings.Join(groupErrs, "; ") + "]"
+		plain += "  " + s
+		styled += "  " + m.theme.Error.Render(s)
 	}
 	return plain, styled
 }

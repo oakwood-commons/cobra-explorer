@@ -89,6 +89,9 @@ func (t *TextInput) Validate() error {
 	if t.validator == nil {
 		return nil
 	}
+	if t.focused {
+		return t.validator(t.buffer)
+	}
 	return t.validator(t.value)
 }
 

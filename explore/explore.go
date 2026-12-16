@@ -25,7 +25,7 @@ func Run(root *cobra.Command, opts ...Option) error {
 	return run(root, os.Stdout, defaultTUIOutput, nil, opts...)
 }
 
-func run(root *cobra.Command, stdout, tuiOut io.Writer, extraProgOpts []tea.ProgramOption, opts ...Option) error {
+func newModel(root *cobra.Command, opts ...Option) model.Model {
 	cfg := defaultConfig()
 	for _, opt := range opts {
 		opt(&cfg)
@@ -38,12 +38,17 @@ func run(root *cobra.Command, stdout, tuiOut io.Writer, extraProgOpts []tea.Prog
 		}
 	}
 
-	m := model.New(root, model.Options{
+	return model.New(root, model.Options{
 		BinaryName: cfg.binaryName,
 		Theme:      th,
 		ThemeSet:   themeSet,
 		ShowHidden: cfg.showHidden,
+		ExcludeCmd: cfg.excludeCmd,
 	})
+}
+
+func run(root *cobra.Command, stdout, tuiOut io.Writer, extraProgOpts []tea.ProgramOption, opts ...Option) error {
+	m := newModel(root, opts...)
 
 	// Render the TUI to stderr (tuiOut) so stdout carries only the built
 	// command string. AltScreen is requested declaratively by the model's
@@ -98,15 +103,9 @@ func NewCommand(root *cobra.Command, opts ...Option) *cobra.Command {
 				}
 				return nil
 			}
-			runOpts := opts
-			if themeName != "" {
-				if _, ok := theme.Get(themeName); !ok {
-					return fmt.Errorf("cobra-explorer: unknown theme %q (available: %s)",
-						themeName, strings.Join(theme.Names(), ", "))
-				}
-				// The user's choice is appended last so it overrides any theme
-				// the developer configured via WithThemeName.
-				runOpts = append(runOpts, WithThemeName(themeName))
+			runOpts, err := buildCommandRunOpts(cmd, opts, themeName)
+			if err != nil {
+				return err
 			}
 			return run(root, cmd.OutOrStdout(), cmd.ErrOrStderr(), nil, runOpts...)
 		},
@@ -122,4 +121,25 @@ func NewCommand(root *cobra.Command, opts ...Option) *cobra.Command {
 		})
 
 	return cmd
+}
+
+func buildCommandRunOpts(cmd *cobra.Command, baseOpts []Option, themeName string) ([]Option, error) {
+	runOpts := append([]Option(nil), baseOpts...)
+	runOpts = append(runOpts, withExcludeCmd(cmd))
+	if themeName != "" {
+		if _, ok := theme.Get(themeName); !ok {
+			return nil, fmt.Errorf("cobra-explorer: unknown theme %q (available: %s)",
+				themeName, strings.Join(theme.Names(), ", "))
+		}
+		// The user's choice is appended last so it overrides any theme
+		// the developer configured via WithThemeName.
+		runOpts = append(runOpts, WithThemeName(themeName))
+	}
+	return runOpts, nil
+}
+
+func withExcludeCmd(cmd *cobra.Command) Option {
+	return func(c *config) {
+		c.excludeCmd = cmd
+	}
 }

@@ -12,6 +12,7 @@ type CommandNode struct {
 	// Documentation
 	Short      string
 	Long       string
+	UseLine    string // Full usage line including positional placeholders (respects BinaryName)
 	Example    string
 	Aliases    []string
 	Deprecated string
@@ -29,6 +30,7 @@ type CommandNode struct {
 
 	// Flag relationship metadata (Cobra 1.8+)
 	RequiredTogether  [][]string
+	OneRequired       [][]string
 	MutuallyExclusive [][]string
 
 	// Hierarchy
@@ -89,7 +91,11 @@ func (n *CommandNode) AllFlags() []FlagInfo {
 		if f.Hidden {
 			continue
 		}
-		inherited = append(inherited, f)
+		if f.Required {
+			required = append(required, f)
+		} else {
+			inherited = append(inherited, f)
+		}
 	}
 	result := make([]FlagInfo, 0, len(required)+len(local)+len(inherited))
 	result = append(result, required...)

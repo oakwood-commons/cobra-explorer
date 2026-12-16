@@ -133,3 +133,129 @@ func TestBuildTree_TotalLeaves(t *testing.T) {
 	node := tree.BuildTree(root, tree.BuildOptions{})
 	assert.Equal(t, 2, node.TotalLeaves)
 }
+
+func TestCommandNode_AllFlags_RequiredInheritedSortedFirst(t *testing.T) {
+	node := &tree.CommandNode{
+		Name: "deploy",
+		Flags: []tree.FlagInfo{
+			{Name: "local-opt", Type: "string"},
+			{Name: "local-req", Type: "string", Required: true},
+		},
+		InheritedFlags: []tree.FlagInfo{
+			{Name: "global-opt", Type: "string", Inherited: true},
+			{Name: "global-req", Type: "string", Inherited: true, Required: true},
+		},
+	}
+
+	all := node.AllFlags()
+	names := make([]string, len(all))
+	for i, f := range all {
+		names[i] = f.Name
+	}
+	assert.Equal(t, []string{"local-req", "global-req", "local-opt", "global-opt"}, names)
+}
+
+func TestBuildTree_ExcludeCmd(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	explorerCmd := &cobra.Command{Use: "tui", Short: "Renamed explorer"}
+	dataCmd := &cobra.Command{Use: "data", Short: "Data operations"}
+	nestedExplore := &cobra.Command{Use: "explore", Short: "Explore datasets"}
+	dataCmd.AddCommand(nestedExplore)
+	root.AddCommand(explorerCmd, dataCmd)
+
+	node := tree.BuildTree(root, tree.BuildOptions{ExcludeCmd: explorerCmd})
+	require.Len(t, node.Children, 1)
+	assert.Equal(t, "data", node.Children[0].Name)
+	require.Len(t, node.Children[0].Children, 1)
+	assert.Equal(t, "explore", node.Children[0].Children[0].Name)
+}
+
+func TestBuildTree_ExcludeTopLevelNames(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	topExplore := &cobra.Command{Use: "explore"}
+	dataCmd := &cobra.Command{Use: "data"}
+	nestedExplore := &cobra.Command{Use: "explore"}
+	dataCmd.AddCommand(nestedExplore)
+	root.AddCommand(topExplore, dataCmd)
+
+	node := tree.BuildTree(root, tree.BuildOptions{ExcludeTopLevelNames: []string{"explore"}})
+	require.Len(t, node.Children, 1)
+	assert.Equal(t, "data", node.Children[0].Name)
+	require.Len(t, node.Children[0].Children, 1)
+	assert.Equal(t, "explore", node.Children[0].Children[0].Name)
+}
+
+func TestBuildTree_MarkPersistentFlagRequired(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	root.PersistentFlags().String("token", "", "auth token")
+	require.NoError(t, root.MarkPersistentFlagRequired("token"))
+
+	deploy := &cobra.Command{
+		Use:  "deploy",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	deploy.Flags().String("region", "", "target region")
+	root.AddCommand(deploy)
+
+	node := tree.BuildTree(root, tree.BuildOptions{})
+	require.Len(t, node.Children, 1)
+	all := node.Children[0].AllFlags()
+	require.Len(t, all, 2)
+	assert.Equal(t, "token", all[0].Name, "required inherited flag must sort before optional local flags")
+	assert.True(t, all[0].Required)
+	assert.True(t, all[0].Inherited)
+}
+
+func TestBuildTree_FlagGroups(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	root.PersistentFlags().String("token", "", "auth token")
+	cmd := &cobra.Command{
+		Use:  "deploy",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	cmd.Flags().String("user", "", "username")
+	cmd.Flags().String("pass", "", "password")
+	cmd.Flags().Bool("json", false, "json output")
+	cmd.Flags().Bool("yaml", false, "yaml output")
+	cmd.Flags().String("file", "", "manifest file")
+	cmd.Flags().String("url", "", "manifest url")
+	cmd.Flags().Bool("legacy", false, "hidden flag in group")
+	require.NoError(t, cmd.Flags().MarkHidden("legacy"))
+	cmd.MarkFlagsRequiredTogether("user", "pass")
+	cmd.MarkFlagsMutuallyExclusive("json", "yaml")
+	cmd.MarkFlagsMutuallyExclusive("json", "legacy")
+	cmd.MarkFlagsOneRequired("file", "url")
+	root.AddCommand(cmd)
+
+	node := tree.BuildTree(root, tree.BuildOptions{})
+	require.Len(t, node.Children, 1)
+	deploy := node.Children[0]
+
+	assert.Equal(t, [][]string{{"user", "pass"}}, deploy.RequiredTogether)
+	assert.Equal(t, [][]string{{"json", "legacy"}, {"json", "yaml"}}, deploy.MutuallyExclusive)
+	assert.Equal(t, [][]string{{"file", "url"}}, deploy.OneRequired)
+}
+
+func TestBuildTree_UseLine(t *testing.T) {
+	root := &cobra.Command{Use: "demo"}
+	setCmd := &cobra.Command{
+		Use:  "set [key] [value]",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	setCmd.Flags().Bool("global", false, "global config")
+
+	plainCmd := &cobra.Command{
+		Use:  "version",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	root.AddCommand(setCmd, plainCmd)
+
+	node := tree.BuildTree(root, tree.BuildOptions{BinaryName: "mycli"})
+	byName := make(map[string]*tree.CommandNode)
+	for _, ch := range node.Children {
+		byName[ch.Name] = ch
+	}
+
+	assert.Equal(t, "mycli set [key] [value] [flags]", byName["set"].UseLine)
+	assert.Equal(t, "mycli version", byName["version"].UseLine)
+}

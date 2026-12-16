@@ -347,3 +347,104 @@ func TestBuiltCommand_IsValid_NoRequiredFlags(t *testing.T) {
 	bc := builder.NewBuiltCommand(leafNode(tree.FlagInfo{Name: "opt", Type: "string"}))
 	assert.True(t, bc.IsValid())
 }
+
+func TestBuiltCommand_UnsetRequiredFlags_IncludesInherited(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	root.PersistentFlags().String("token", "", "auth token")
+	require.NoError(t, root.MarkPersistentFlagRequired("token"))
+	deploy := &cobra.Command{
+		Use:  "deploy",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	deploy.Flags().String("name", "", "deployment name")
+	require.NoError(t, deploy.MarkFlagRequired("name"))
+	root.AddCommand(deploy)
+
+	treeRoot := tree.BuildTree(root, tree.BuildOptions{})
+	require.Len(t, treeRoot.Children, 1)
+	bc := builder.NewBuiltCommand(treeRoot.Children[0])
+
+	assert.Equal(t, []string{"name", "token"}, bc.UnsetRequiredFlags())
+	assert.False(t, bc.IsValid())
+
+	bc.SetFlag("name", "prod")
+	assert.Equal(t, []string{"token"}, bc.UnsetRequiredFlags())
+	assert.False(t, bc.IsValid())
+
+	bc.SetFlag("token", "secret")
+	assert.Empty(t, bc.UnsetRequiredFlags())
+	assert.True(t, bc.IsValid())
+}
+
+func TestBuiltCommand_UnsetRequiredFlags_IncludesHiddenWhenPresent(t *testing.T) {
+	node := &tree.CommandNode{
+		Name:     "deploy",
+		FullPath: []string{"mycli", "deploy"},
+		Runnable: true,
+		Flags: []tree.FlagInfo{
+			{Name: "secret", Type: "string", Required: true, Hidden: true},
+		},
+	}
+	bc := builder.NewBuiltCommand(node)
+	assert.Equal(t, []string{"secret"}, bc.UnsetRequiredFlags())
+	assert.False(t, bc.IsValid())
+}
+
+func TestBuiltCommand_FlagGroupErrors(t *testing.T) {
+	baseNode := func() *tree.CommandNode {
+		return &tree.CommandNode{
+			Name:     "deploy",
+			FullPath: []string{"mycli", "deploy"},
+			Runnable: true,
+			Flags: []tree.FlagInfo{
+				{Name: "user", Type: "string"},
+				{Name: "pass", Type: "string"},
+				{Name: "json", Type: "bool"},
+				{Name: "yaml", Type: "bool"},
+				{Name: "file", Type: "string"},
+				{Name: "url", Type: "string"},
+			},
+			RequiredTogether:  [][]string{{"user", "pass"}},
+			MutuallyExclusive: [][]string{{"json", "yaml"}},
+			OneRequired:       [][]string{{"file", "url"}},
+		}
+	}
+
+	t.Run("one required unsatisfied blocks IsValid", func(t *testing.T) {
+		bc := builder.NewBuiltCommand(baseNode())
+		errs := bc.FlagGroupErrors()
+		require.Len(t, errs, 1)
+		assert.Contains(t, errs[0], "one required")
+		assert.False(t, bc.IsValid())
+	})
+
+	t.Run("required together partially set reports missing peer", func(t *testing.T) {
+		bc := builder.NewBuiltCommand(baseNode())
+		bc.SetFlag("file", "app.yaml")
+		bc.SetFlag("user", "alice")
+		errs := bc.FlagGroupErrors()
+		require.Len(t, errs, 1)
+		assert.Contains(t, errs[0], "required together")
+		assert.Contains(t, errs[0], "pass")
+		assert.False(t, bc.IsValid())
+
+		bc.SetFlag("pass", "secret")
+		assert.Empty(t, bc.FlagGroupErrors())
+		assert.True(t, bc.IsValid())
+	})
+
+	t.Run("mutually exclusive flags both set reports error", func(t *testing.T) {
+		bc := builder.NewBuiltCommand(baseNode())
+		bc.SetFlag("url", "https://example.com")
+		bc.SetFlag("json", "true")
+		bc.SetFlag("yaml", "true")
+		errs := bc.FlagGroupErrors()
+		require.Len(t, errs, 1)
+		assert.Contains(t, errs[0], "mutually exclusive")
+		assert.False(t, bc.IsValid())
+
+		bc.UnsetFlag("yaml")
+		assert.Empty(t, bc.FlagGroupErrors())
+		assert.True(t, bc.IsValid())
+	})
+}

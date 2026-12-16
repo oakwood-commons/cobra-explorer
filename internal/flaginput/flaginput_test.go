@@ -112,6 +112,56 @@ func TestValidateInt(t *testing.T) {
 	assert.Error(t, flaginput.ValidateInt("3.14"))
 }
 
+func TestValidateUint(t *testing.T) {
+	assert.NoError(t, flaginput.ValidateUint(""))
+	assert.NoError(t, flaginput.ValidateUint("0"))
+	assert.NoError(t, flaginput.ValidateUint("42"))
+	assert.Error(t, flaginput.ValidateUint("-1"))
+	assert.Error(t, flaginput.ValidateUint("abc"))
+}
+
+func TestNew_NumericBitSizeValidation(t *testing.T) {
+	tests := []struct {
+		flagType string
+		valid    []string
+		invalid  []string
+	}{
+		{"int", []string{"-42", "0", "42"}, []string{"99999999999999999999999", "abc"}},
+		{"int8", []string{"-128", "0", "127"}, []string{"-129", "128", "abc"}},
+		{"int16", []string{"-32768", "32767"}, []string{"-32769", "32768"}},
+		{"int32", []string{"-2147483648", "2147483647"}, []string{"2147483648"}},
+		{"int64", []string{"-9223372036854775808", "9223372036854775807"}, []string{"9223372036854775808"}},
+		{"uint", []string{"0", "42"}, []string{"-1", "99999999999999999999999"}},
+		{"uint8", []string{"0", "255"}, []string{"-1", "256"}},
+		{"uint16", []string{"0", "65535"}, []string{"-1", "65536"}},
+		{"uint32", []string{"0", "4294967295"}, []string{"-1", "4294967296"}},
+		{"uint64", []string{"0", "18446744073709551615"}, []string{"-1", "18446744073709551616"}},
+		{"float32", []string{"-3.5", "3.4e38"}, []string{"1e40", "abc"}},
+		{"float64", []string{"-3.5", "1e100"}, []string{"abc"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.flagType, func(t *testing.T) {
+			fi := flaginput.New(tree.FlagInfo{Name: "n", Type: tt.flagType})
+			for _, v := range tt.valid {
+				assert.NoErrorf(t, fi.SetValue(v).Validate(), "%s should accept %q", tt.flagType, v)
+			}
+			for _, v := range tt.invalid {
+				assert.Errorf(t, fi.SetValue(v).Validate(), "%s should reject %q", tt.flagType, v)
+			}
+		})
+	}
+}
+
+func TestTextInput_ValidateChecksBufferWhileFocused(t *testing.T) {
+	fi := flaginput.New(tree.FlagInfo{Name: "port", Type: "uint16"}).Focus()
+	fi = typeString(fi, "abc")
+	assert.Error(t, fi.Validate(), "Validate should inspect the live editing buffer while focused")
+
+	fi = fi.HandleKey(key("ctrl+u"))
+	fi = typeString(fi, "8080")
+	assert.NoError(t, fi.Validate())
+}
+
 func TestValidateFloat(t *testing.T) {
 	assert.NoError(t, flaginput.ValidateFloat(""))
 	assert.NoError(t, flaginput.ValidateFloat("3.14"))

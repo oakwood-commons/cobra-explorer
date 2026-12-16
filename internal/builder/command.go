@@ -175,21 +175,93 @@ func isShellSafe(s string) bool {
 	return true
 }
 
-// UnsetRequiredFlags returns names of required flags that have no emitted value.
+// UnsetRequiredFlags returns names of required flags (local or inherited,
+// including hidden flags enforced by Cobra) that have no emitted value.
 func (bc *BuiltCommand) UnsetRequiredFlags() []string {
 	var missing []string
-	for _, f := range bc.Node.Flags {
-		if f.Required {
-			val, ok := bc.FlagValues[f.Name]
-			if !ok || len(flagArgs(f, val)) == 0 {
+	seen := make(map[string]struct{})
+	check := func(flags []tree.FlagInfo) {
+		for _, f := range flags {
+			if _, dup := seen[f.Name]; dup {
+				continue
+			}
+			seen[f.Name] = struct{}{}
+			if f.Required && !bc.isFlagSet(f) {
 				missing = append(missing, f.Name)
 			}
 		}
 	}
+	check(bc.Node.Flags)
+	check(bc.Node.InheritedFlags)
 	return missing
 }
 
-// IsValid returns true if all required flags are set.
+// FlagGroupErrors validates Cobra 1.8+ flag-group constraints
+// (RequiredTogether, OneRequired, MutuallyExclusive) and returns human-readable
+// violation descriptions.
+func (bc *BuiltCommand) FlagGroupErrors() []string {
+	byName := make(map[string]tree.FlagInfo, len(bc.Node.Flags)+len(bc.Node.InheritedFlags))
+	for _, f := range bc.Node.InheritedFlags {
+		byName[f.Name] = f
+	}
+	for _, f := range bc.Node.Flags {
+		byName[f.Name] = f
+	}
+	isSet := func(name string) bool {
+		f, ok := byName[name]
+		if !ok {
+			return false
+		}
+		return bc.isFlagSet(f)
+	}
+
+	var errs []string
+	for _, group := range bc.Node.RequiredTogether {
+		var set, unset []string
+		for _, name := range group {
+			if isSet(name) {
+				set = append(set, name)
+			} else {
+				unset = append(unset, name)
+			}
+		}
+		if len(set) > 0 && len(unset) > 0 {
+			errs = append(errs, fmt.Sprintf("required together [%s]: missing %s",
+				strings.Join(group, ", "), strings.Join(unset, ", ")))
+		}
+	}
+	for _, group := range bc.Node.OneRequired {
+		anySet := false
+		for _, name := range group {
+			if isSet(name) {
+				anySet = true
+				break
+			}
+		}
+		if !anySet {
+			errs = append(errs, fmt.Sprintf("one required: %s", strings.Join(group, " | ")))
+		}
+	}
+	for _, group := range bc.Node.MutuallyExclusive {
+		var set []string
+		for _, name := range group {
+			if isSet(name) {
+				set = append(set, name)
+			}
+		}
+		if len(set) > 1 {
+			errs = append(errs, fmt.Sprintf("mutually exclusive: %s", strings.Join(set, ", ")))
+		}
+	}
+	return errs
+}
+
+func (bc *BuiltCommand) isFlagSet(f tree.FlagInfo) bool {
+	val, ok := bc.FlagValues[f.Name]
+	return ok && len(flagArgs(f, val)) > 0
+}
+
+// IsValid returns true if all required flags and flag-group rules are satisfied.
 func (bc *BuiltCommand) IsValid() bool {
-	return len(bc.UnsetRequiredFlags()) == 0
+	return len(bc.UnsetRequiredFlags()) == 0 && len(bc.FlagGroupErrors()) == 0
 }

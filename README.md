@@ -11,9 +11,9 @@ An interactive TUI for any [Cobra](https://github.com/spf13/cobra)-based CLI app
 
 ## Features
 
-- **Command tree navigation** — Browse all commands and subcommands in an interactive tree
-- **Flag discovery** — See all flags with types, defaults, and descriptions
-- **Command builder** — Assemble commands visually with type-aware flag inputs (using each flag's shorthand form when available)
+- **Command tree navigation** — Browse all commands and subcommands (including deprecated commands with strikethrough and notices) in an interactive tree
+- **Flag discovery** — See all flags with types, defaults, required/inherited badges, flag-group rules, and descriptions
+- **Command builder** — Assemble commands visually with type-aware, validated flag inputs (using each flag's shorthand form when available) and live flag-group validation
 - **Clipboard copy** — Copy the assembled command string to your clipboard
 - **Zero-config integration** — Add to any Cobra CLI with a single line of code
 
@@ -220,7 +220,7 @@ only the focused zone responds to arrow keys and `Enter`.
 | `↑`/`k`, `↓`/`j` | Flags | Move between flags |
 | `Space` | Flag (bool) | Toggle the flag |
 | `Enter` | Flag | Toggle a bool, or start editing a value flag |
-| `Enter` / `Tab` | Flag (editing) | Commit the value |
+| `Enter` / `Tab` | Flag (editing) | Validate and commit the value (invalid typed values stay in edit mode with an inline error) |
 | `Esc` | Flag (editing) | Cancel and restore the previous value |
 | `Enter` | Command Bar | Paste the command to the shell |
 | `c` | Command Bar | Copy the command string to the clipboard |

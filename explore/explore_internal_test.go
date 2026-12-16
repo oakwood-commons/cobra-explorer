@@ -65,3 +65,33 @@ func TestRun_QuitEmitsNothingToStdout(t *testing.T) {
 
 	assert.Empty(t, stdout.String(), "quitting without Enter must not write to stdout")
 }
+
+func TestNewCommand_ExcludesItselfEvenWhenRenamed(t *testing.T) {
+	root := &cobra.Command{Use: "mycli", Short: "My CLI"}
+	tuiCmd := NewCommand(root)
+	tuiCmd.Use = "tui"
+	dataCmd := &cobra.Command{Use: "data", Short: "Data"}
+	dataCmd.AddCommand(&cobra.Command{
+		Use:  "explore",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	})
+	root.AddCommand(tuiCmd, dataCmd)
+
+	runOpts, err := buildCommandRunOpts(tuiCmd, nil, "")
+	require.NoError(t, err)
+
+	m := newModel(root, runOpts...)
+	tm, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	// Check rendered tree excludes renamed "tui" while keeping "data".
+	view := tm.View().Content
+	assert.NotContains(t, view, "tui")
+	assert.Contains(t, view, "data")
+
+	// Expand "data" in tree to verify nested "explore" subcommand is preserved.
+	tm, _ = tm.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	tm, cmd := tm.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})
+	if cmd != nil {
+		tm, _ = tm.Update(cmd())
+	}
+	assert.Contains(t, tm.View().Content, "explore")
+}

@@ -48,11 +48,30 @@ func New(f tree.FlagInfo) FlagInput {
 	switch f.Type {
 	case "bool":
 		return NewToggle(f)
-	case "int", "int8", "int16", "int32", "int64",
-		"uint", "uint8", "uint16", "uint32", "uint64":
-		return NewTextInput(f, ValidateInt)
-	case "float32", "float64":
-		return NewTextInput(f, ValidateFloat)
+	case "int":
+		return NewTextInput(f, ValidateIntBitSize(strconv.IntSize))
+	case "int8":
+		return NewTextInput(f, ValidateIntBitSize(8))
+	case "int16":
+		return NewTextInput(f, ValidateIntBitSize(16))
+	case "int32":
+		return NewTextInput(f, ValidateIntBitSize(32))
+	case "int64":
+		return NewTextInput(f, ValidateIntBitSize(64))
+	case "uint":
+		return NewTextInput(f, ValidateUintBitSize(strconv.IntSize))
+	case "uint8":
+		return NewTextInput(f, ValidateUintBitSize(8))
+	case "uint16":
+		return NewTextInput(f, ValidateUintBitSize(16))
+	case "uint32":
+		return NewTextInput(f, ValidateUintBitSize(32))
+	case "uint64":
+		return NewTextInput(f, ValidateUintBitSize(64))
+	case "float32":
+		return NewTextInput(f, ValidateFloatBitSize(32))
+	case "float64":
+		return NewTextInput(f, ValidateFloatBitSize(64))
 	case "duration":
 		return NewTextInput(f, ValidateDuration)
 	case "count":
@@ -67,28 +86,58 @@ func New(f tree.FlagInfo) FlagInput {
 	}
 }
 
-// ValidateInt checks if a string is a valid integer.
+// ValidateInt checks if a string is a valid signed 64-bit integer.
 func ValidateInt(v string) error {
-	if v == "" {
-		return nil
-	}
-	_, err := strconv.ParseInt(v, 10, 64)
-	if err != nil {
-		return fmt.Errorf("expected integer, got %q", v)
-	}
-	return nil
+	return ValidateIntBitSize(64)(v)
 }
 
-// ValidateFloat checks if a string is a valid float.
-func ValidateFloat(v string) error {
-	if v == "" {
+// ValidateIntBitSize returns a validator for signed integers of the given bit width.
+func ValidateIntBitSize(bitSize int) Validator {
+	return func(v string) error {
+		if v == "" {
+			return nil
+		}
+		if _, err := strconv.ParseInt(v, 10, bitSize); err != nil {
+			return fmt.Errorf("expected int%d, got %q", bitSize, v)
+		}
 		return nil
 	}
-	_, err := strconv.ParseFloat(v, 64)
-	if err != nil {
-		return fmt.Errorf("expected number, got %q", v)
+}
+
+// ValidateUint checks if a string is a valid unsigned 64-bit integer.
+func ValidateUint(v string) error {
+	return ValidateUintBitSize(64)(v)
+}
+
+// ValidateUintBitSize returns a validator for unsigned integers of the given bit width.
+func ValidateUintBitSize(bitSize int) Validator {
+	return func(v string) error {
+		if v == "" {
+			return nil
+		}
+		if _, err := strconv.ParseUint(v, 10, bitSize); err != nil {
+			return fmt.Errorf("expected uint%d, got %q", bitSize, v)
+		}
+		return nil
 	}
-	return nil
+}
+
+// ValidateFloat checks if a string is a valid 64-bit floating-point number.
+func ValidateFloat(v string) error {
+	return ValidateFloatBitSize(64)(v)
+}
+
+// ValidateFloatBitSize returns a validator for floating-point numbers of the given bit width.
+func ValidateFloatBitSize(bitSize int) Validator {
+	return func(v string) error {
+		if v == "" {
+			return nil
+		}
+		if _, err := strconv.ParseFloat(v, bitSize); err != nil {
+			return fmt.Errorf("expected float%d, got %q", bitSize, v)
+		}
+		return nil
+	}
 }
 
 // ValidateDuration checks if a string is a valid Go duration.
