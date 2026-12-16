@@ -43,6 +43,7 @@ All implementation lives under `internal/` to prevent consumers from depending o
 | `internal/theme` | Theme struct and built-in themes (dark/light) |
 | `internal/layout` | Panel sizing and responsive layout calculations |
 | `internal/scrollbar` | Custom scrollbar rendering component |
+| `internal/search` | Case-insensitive fuzzy / substring matcher and inline search bar |
 
 ### Design Document
 

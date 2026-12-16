@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"charm.land/bubbles/v2/textinput"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -17,6 +18,7 @@ import (
 	"github.com/oakwood-commons/cobra-explorer/internal/flaginput"
 	"github.com/oakwood-commons/cobra-explorer/internal/layout"
 	"github.com/oakwood-commons/cobra-explorer/internal/scrollbar"
+	"github.com/oakwood-commons/cobra-explorer/internal/search"
 	"github.com/oakwood-commons/cobra-explorer/internal/theme"
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
 )
@@ -94,6 +96,16 @@ type Model struct {
 	descLineCount int    // wrapped line count of command descContent (independent of flag detail viewport)
 	descSubject   string // tracks displayed viewport subject to reset scroll only on subject switch
 
+	// Input panel search / filter state (visibleInputs maps row -> raw input index).
+	flagSearching      bool
+	flagSearchInput    textinput.Model
+	flagQuery          string
+	preFlagSearchQuery string
+	preFlagSearchRaw   int
+	hideInherited      bool // persists across command switches in the session
+	requiredOnly       bool // resets on command switch
+	visibleInputs      []int
+
 	// Session caches.
 	drafts            map[string]commandDraft
 	suggestionCache   map[string][]string
@@ -153,6 +165,8 @@ func New(root *cobra.Command, opts Options) Model {
 		treeRoot:          treeRoot,
 		treeM:             tree.NewModel(treeRoot, th).SetFocused(true),
 		descVP:            viewport.New(viewport.WithWidth(80), viewport.WithHeight(10)),
+		flagSearchInput:   search.NewInput("filter flags...", th),
+		preFlagSearchRaw:  -1,
 		clip:              clip,
 		theme:             th,
 		binaryName:        binaryName,
@@ -184,11 +198,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
 		}
-		// While a flag is being edited, every other key belongs to the field
-		// (Enter/Tab commit, Esc cancels), so global shortcuts like "q" are
-		// typed instead of triggering.
+		// While a flag is being edited or a search prompt is open, every other
+		// key belongs to the active input so global shortcuts like "q" or Tab
+		// are typed instead of triggering.
 		if m.editing {
 			return m.handleFlagEdit(msg)
+		}
+		if m.treeM.IsSearching() {
+			return m.handleTree(msg)
+		}
+		if m.flagSearching {
+			return m.handleFlagSearch(msg)
 		}
 		switch msg.String() {
 		case "q":
@@ -212,13 +232,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tea.PasteMsg:
-		if m.editing && m.totalInputs() > 0 {
-			fi, _ := m.inputAt(m.flagCursor)
-			if ph, ok := fi.(flaginput.PasteHandler); ok {
-				fi = ph.HandlePaste(msg)
-				m.setInputAt(m.flagCursor, fi)
-				m.refreshEditErr(fi)
+		switch {
+		case m.editing:
+			if rawIdx, ok := m.rawInputIndex(m.flagCursor); ok {
+				fi, _ := m.inputAt(rawIdx)
+				if ph, ok := fi.(flaginput.PasteHandler); ok {
+					fi = ph.HandlePaste(msg)
+					m.setInputAt(rawIdx, fi)
+					m.refreshEditErr(fi)
+				}
 			}
+		case m.treeM.IsSearching():
+			var cmd tea.Cmd
+			m.treeM, cmd = m.treeM.Update(msg)
+			return m, cmd
+		case m.flagSearching:
+			m.flagSearchInput, _ = m.flagSearchInput.Update(msg)
+			m.flagQuery = strings.TrimSpace(m.flagSearchInput.Value())
+			m.recomputeVisibleInputs()
+			m.syncDescViewport()
 		}
 		return m, nil
 
@@ -226,11 +258,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cacheKey := suggestionCacheKey(msg.nodeKey, msg.flagName)
 		delete(m.suggestionPending, cacheKey)
 		m.suggestionCache[cacheKey] = msg.suggestions
-		if m.editing && m.built != nil && m.built.Node.CommandString() == msg.nodeKey && m.totalInputs() > 0 {
-			fi, argIdx := m.inputAt(m.flagCursor)
-			if argIdx < 0 && fi.Flag().Name == msg.flagName {
-				if sug, ok := fi.(flaginput.Suggester); ok {
-					sug.SetSuggestions(msg.suggestions)
+		if m.editing && m.built != nil && m.built.Node.CommandString() == msg.nodeKey {
+			if rawIdx, ok := m.rawInputIndex(m.flagCursor); ok {
+				fi, argIdx := m.inputAt(rawIdx)
+				if argIdx < 0 && fi.Flag().Name == msg.flagName {
+					if sug, ok := fi.(flaginput.Suggester); ok {
+						sug.SetSuggestions(msg.suggestions)
+					}
 				}
 			}
 		}
@@ -299,13 +333,56 @@ func (m Model) handleDesc(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleFlags(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	total := m.totalInputs()
-	if total == 0 {
+	if m.totalInputs() == 0 {
+		return m, nil
+	}
+	switch msg.String() {
+	case "/":
+		m.preFlagSearchQuery = m.flagQuery
+		if rawIdx, ok := m.rawInputIndex(m.flagCursor); ok {
+			m.preFlagSearchRaw = rawIdx
+		} else {
+			m.preFlagSearchRaw = -1
+		}
+		m.flagSearching = true
+		m.flagSearchInput.SetValue(m.flagQuery)
+		m.flagSearchInput.CursorEnd()
+		_ = m.flagSearchInput.Focus()
+		m.scrollFlags()
+		return m, nil
+	case "i":
+		m.hideInherited = !m.hideInherited
+		m.recomputeVisibleInputs()
+		m.syncDescViewport()
+		return m, nil
+	case "r":
+		m.requiredOnly = !m.requiredOnly
+		m.recomputeVisibleInputs()
+		m.syncDescViewport()
+		return m, nil
+	case "esc":
+		if m.flagQuery != "" {
+			m.flagQuery = ""
+			m.flagSearchInput.SetValue("")
+			m.recomputeVisibleInputs()
+			m.syncDescViewport()
+		}
+		return m, nil
+	case "pgdown", "ctrl+d":
+		m.descVP.HalfPageDown()
+		return m, nil
+	case "pgup", "ctrl+u":
+		m.descVP.HalfPageUp()
+		return m, nil
+	}
+
+	visTotal := len(m.visibleInputs)
+	if visTotal == 0 {
 		return m, nil
 	}
 	switch msg.String() {
 	case "j", "down":
-		if m.flagCursor < total-1 {
+		if m.flagCursor < visTotal-1 {
 			m.flagCursor++
 			m.scrollFlags()
 			m.syncDescViewport()
@@ -316,30 +393,38 @@ func (m Model) handleFlags(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.scrollFlags()
 			m.syncDescViewport()
 		}
-	case "pgdown", "ctrl+d":
-		m.descVP.HalfPageDown()
-	case "pgup", "ctrl+u":
-		m.descVP.HalfPageUp()
 	case "enter":
-		fi, argIdx := m.inputAt(m.flagCursor)
+		rawIdx, ok := m.rawInputIndex(m.flagCursor)
+		if !ok {
+			return m, nil
+		}
+		fi, argIdx := m.inputAt(rawIdx)
 		if argIdx < 0 && fi.Flag().Type == "bool" {
-			m.toggleBool(m.flagCursor - len(m.argInputs))
+			m.toggleBool(rawIdx - len(m.argInputs))
 			return m, nil
 		}
 		m.editing = true
 		fi = fi.Focus()
-		m.setInputAt(m.flagCursor, fi)
+		m.setInputAt(rawIdx, fi)
 		return m, m.maybeLoadSuggestions(fi, argIdx)
 	case "space":
-		fi, argIdx := m.inputAt(m.flagCursor)
+		rawIdx, ok := m.rawInputIndex(m.flagCursor)
+		if !ok {
+			return m, nil
+		}
+		fi, argIdx := m.inputAt(rawIdx)
 		if argIdx < 0 && fi.Flag().Type == "bool" {
-			m.toggleBool(m.flagCursor - len(m.argInputs))
+			m.toggleBool(rawIdx - len(m.argInputs))
 		}
 	case "+", "-":
-		fi, argIdx := m.inputAt(m.flagCursor)
+		rawIdx, ok := m.rawInputIndex(m.flagCursor)
+		if !ok {
+			return m, nil
+		}
+		fi, argIdx := m.inputAt(rawIdx)
 		if argIdx < 0 && fi.Flag().Type == "count" {
 			fi = fi.HandleKey(msg)
-			m.setInputAt(m.flagCursor, fi)
+			m.setInputAt(rawIdx, fi)
 			if fi.Value() == "" {
 				m.built.UnsetFlag(fi.Flag().Name)
 			} else {
@@ -350,6 +435,55 @@ func (m Model) handleFlags(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+func (m Model) handleFlagSearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "enter":
+		m.flagSearching = false
+		m.flagSearchInput.Blur()
+		m.scrollFlags()
+		return m, nil
+	case "esc":
+		m.flagSearching = false
+		m.flagSearchInput.Blur()
+		m.flagQuery = m.preFlagSearchQuery
+		m.flagSearchInput.SetValue(m.flagQuery)
+		m.recomputeVisibleInputs()
+		if m.preFlagSearchRaw >= 0 {
+			for visIdx, rawIdx := range m.visibleInputs {
+				if rawIdx == m.preFlagSearchRaw {
+					m.flagCursor = visIdx
+					m.scrollFlags()
+					break
+				}
+			}
+		}
+		m.preFlagSearchQuery = ""
+		m.preFlagSearchRaw = -1
+		m.syncDescViewport()
+		return m, nil
+	case "up", "ctrl+p":
+		if m.flagCursor > 0 {
+			m.flagCursor--
+			m.scrollFlags()
+			m.syncDescViewport()
+		}
+		return m, nil
+	case "down", "ctrl+n":
+		if m.flagCursor < len(m.visibleInputs)-1 {
+			m.flagCursor++
+			m.scrollFlags()
+			m.syncDescViewport()
+		}
+		return m, nil
+	default:
+		m.flagSearchInput, _ = m.flagSearchInput.Update(msg)
+		m.flagQuery = strings.TrimSpace(m.flagSearchInput.Value())
+		m.recomputeVisibleInputs()
+		m.syncDescViewport()
+		return m, nil
+	}
 }
 
 func suggestionCacheKey(nodeKey, flagName string) string {
@@ -392,7 +526,12 @@ func (m *Model) maybeLoadSuggestions(fi flaginput.FlagInput, argIdx int) tea.Cmd
 }
 
 func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	fi, argIdx := m.inputAt(m.flagCursor)
+	rawIdx, ok := m.rawInputIndex(m.flagCursor)
+	if !ok {
+		m.editing = false
+		return m, nil
+	}
+	fi, argIdx := m.inputAt(rawIdx)
 	switch msg.String() {
 	case "enter", "tab":
 		if err := fi.Validate(); err != nil {
@@ -401,7 +540,7 @@ func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		fi = fi.Blur()
-		m.setInputAt(m.flagCursor, fi)
+		m.setInputAt(rawIdx, fi)
 		switch {
 		case argIdx >= 0:
 			m.argValues[argIdx] = fi.Value()
@@ -423,13 +562,13 @@ func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		} else if m.built != nil {
 			oldVal = m.built.FlagValues[fi.Flag().Name]
 		}
-		m.setInputAt(m.flagCursor, fi.Blur().SetValue(oldVal))
+		m.setInputAt(rawIdx, fi.Blur().SetValue(oldVal))
 		m.editing = false
 		m.editErr = ""
 		m.syncDescViewport()
 	default:
 		fi = fi.HandleKey(msg)
-		m.setInputAt(m.flagCursor, fi)
+		m.setInputAt(rawIdx, fi)
 		m.refreshEditErr(fi)
 	}
 	return m, nil
@@ -582,6 +721,17 @@ func (m *Model) selectNode(node *tree.CommandNode) {
 	m.editing = false
 	m.editErr = ""
 	m.copyStatus = copyNone
+	// Reset per-command flag filters (search query & required-only) while
+	// keeping hideInherited sticky across command switches in the session.
+	m.flagSearching = false
+	m.flagSearchInput.Blur()
+	m.flagSearchInput.SetValue("")
+	m.flagQuery = ""
+	m.preFlagSearchQuery = ""
+	m.preFlagSearchRaw = -1
+	m.requiredOnly = false
+	m.visibleInputs = nil
+	m.recomputeVisibleInputs()
 
 	if m.width > 0 {
 		m.reflow()
@@ -681,11 +831,13 @@ func (m *Model) syncDescViewport() {
 	}
 	if flagContent := m.descBodyContent(); flagContent != "" {
 		content = flagContent
-		fi, argIdx := m.inputAt(m.flagCursor)
-		if argIdx >= 0 {
-			subject = fmt.Sprintf("arg:%s:%d", subject, argIdx)
-		} else {
-			subject = fmt.Sprintf("flag:%s:%s", subject, fi.Flag().Name)
+		if rawIdx, ok := m.rawInputIndex(m.flagCursor); ok {
+			fi, argIdx := m.inputAt(rawIdx)
+			if argIdx >= 0 {
+				subject = fmt.Sprintf("arg:%s:%d", subject, argIdx)
+			} else {
+				subject = fmt.Sprintf("flag:%s:%s", subject, fi.Flag().Name)
+			}
 		}
 	}
 
@@ -738,9 +890,10 @@ func (m *Model) toggleBool(idx int) {
 }
 
 func (m *Model) scrollFlags() {
-	vis := layout.ContentRows(m.ly.FlagsInnerH)
-	if vis < 1 {
-		vis = 1
+	vis := m.flagListRows()
+	if vis <= 0 {
+		m.flagScroll = 0
+		return
 	}
 	if m.flagCursor < m.flagScroll {
 		m.flagScroll = m.flagCursor
@@ -748,6 +901,23 @@ func (m *Model) scrollFlags() {
 	if m.flagCursor >= m.flagScroll+vis {
 		m.flagScroll = m.flagCursor - vis + 1
 	}
+	if m.flagScroll < 0 {
+		m.flagScroll = 0
+	}
+}
+
+func (m Model) flagListRows() int {
+	vis := layout.ContentRows(m.ly.FlagsInnerH)
+	if m.flagSearching {
+		if vis <= 1 {
+			return 0
+		}
+		return vis - 1
+	}
+	if vis < 1 {
+		return 1
+	}
+	return vis
 }
 
 func (m Model) buildDescription(node *tree.CommandNode) string {
@@ -816,7 +986,7 @@ func (m Model) View() tea.View {
 	header := m.headerBar()
 
 	treePanel := m.borderedPanel(m.zone == ZoneTree, m.ly.TreeInnerW, m.ly.TreeInnerH,
-		m.theme.Subheading.Render("Commands")+"\n"+m.treeBody())
+		m.theme.Subheading.Render(m.treePanelTitle())+"\n"+m.treeBody())
 
 	descPanel := m.borderedPanel(m.zone == ZoneDesc, m.ly.DescInnerW, m.ly.DescInnerH,
 		m.descTitle()+"\n"+m.descBody())
@@ -895,17 +1065,19 @@ func (m Model) borderedPanel(focused bool, w, h int, content string) string {
 
 func (m Model) descTitle() string {
 	// Show focused argument or flag name when the inputs zone is focused.
-	if m.zone == ZoneFlags && m.totalInputs() > 0 {
-		fi, argIdx := m.inputAt(m.flagCursor)
-		if argIdx >= 0 {
-			return m.theme.Subheading.Render("arg: " + m.argSpecs[argIdx].Name)
+	if m.zone == ZoneFlags {
+		if rawIdx, ok := m.rawInputIndex(m.flagCursor); ok {
+			fi, argIdx := m.inputAt(rawIdx)
+			if argIdx >= 0 {
+				return m.theme.Subheading.Render("arg: " + m.argSpecs[argIdx].Name)
+			}
+			f := fi.Flag()
+			title := "--" + f.Name
+			if f.Shorthand != "" {
+				title = "-" + f.Shorthand + ", " + title
+			}
+			return m.theme.Subheading.Render(title)
 		}
-		f := fi.Flag()
-		title := "--" + f.Name
-		if f.Shorthand != "" {
-			title = "-" + f.Shorthand + ", " + title
-		}
-		return m.theme.Subheading.Render(title)
 	}
 	title := "Details"
 	if c := m.treeM.Cursor(); c != nil {
@@ -916,12 +1088,14 @@ func (m Model) descTitle() string {
 
 func (m Model) descBodyContent() string {
 	// When inputs zone is focused, show argument or flag details instead of command description.
-	if m.zone == ZoneFlags && m.totalInputs() > 0 {
-		fi, argIdx := m.inputAt(m.flagCursor)
-		if argIdx >= 0 {
-			return m.buildArgDetail(argIdx, m.argSpecs[argIdx])
+	if m.zone == ZoneFlags {
+		if rawIdx, ok := m.rawInputIndex(m.flagCursor); ok {
+			fi, argIdx := m.inputAt(rawIdx)
+			if argIdx >= 0 {
+				return m.buildArgDetail(argIdx, m.argSpecs[argIdx])
+			}
+			return m.buildFlagDetail(fi.Flag())
 		}
-		return m.buildFlagDetail(fi.Flag())
 	}
 	return ""
 }
@@ -1002,15 +1176,26 @@ func writeFlagGroupPeers(sb *strings.Builder, label, flagName string, groups [][
 	}
 }
 
+func (m Model) treePanelTitle() string {
+	if q := m.treeM.Query(); q != "" {
+		return "Commands [/" + q + "]"
+	}
+	return "Commands"
+}
+
 func (m Model) treeBody() string {
+	listH := m.treeM.ListHeight()
 	content := m.treeM.View()
-	if m.treeM.TotalCount() > m.treeM.Height() {
+	if m.treeM.TotalCount() > listH && listH > 0 {
 		// Pad content to fill panel width minus scrollbar column.
 		colW := m.ly.TreeInnerW - 1
 		content = m.theme.Body.Width(colW).Render(content)
-		bar := scrollbar.Render(m.treeM.Height(), m.treeM.TotalCount(), m.treeM.ScrollOffset(),
+		bar := scrollbar.Render(listH, m.treeM.TotalCount(), m.treeM.ScrollOffset(),
 			m.theme.Scrollbar)
 		content = lipgloss.JoinHorizontal(lipgloss.Top, content, bar)
+	}
+	if m.treeM.IsSearching() {
+		return m.treeM.SearchView(m.ly.TreeInnerW) + "\n" + content
 	}
 	return content
 }
@@ -1028,53 +1213,82 @@ func (m Model) descBody() string {
 func (m Model) inputsPanelTitle() string {
 	hasArgs := len(m.argInputs) > 0
 	hasFlags := len(m.flagInputs) > 0
+	var base string
 	switch {
 	case hasArgs && hasFlags:
-		return "Arguments & Flags"
+		base = "Arguments & Flags"
 	case hasArgs:
-		return "Arguments"
+		base = "Arguments"
 	default:
-		return "Flags"
+		base = "Flags"
 	}
+	var badges []string
+	if m.hideInherited {
+		badges = append(badges, "[local]")
+	}
+	if m.requiredOnly {
+		badges = append(badges, "[required]")
+	}
+	if m.flagQuery != "" {
+		badges = append(badges, "[/"+m.flagQuery+"]")
+	}
+	if len(badges) > 0 {
+		return base + " " + strings.Join(badges, " ")
+	}
+	return base
+}
+
+func (m Model) flagSearchView(width int) string {
+	return search.RenderBar(m.flagSearchInput, width, m.theme)
 }
 
 func (m Model) flagsBody() string {
-	total := m.totalInputs()
-	if total == 0 {
+	if m.totalInputs() == 0 {
 		if m.built == nil {
 			return m.theme.Dim.Render("  Select a runnable command")
 		}
 		return m.theme.Dim.Render("  No flags")
 	}
 
-	vis := layout.ContentRows(m.ly.FlagsInnerH)
-	if vis < 1 {
-		vis = 1
+	searchPrefix := ""
+	if m.flagSearching {
+		searchPrefix = m.flagSearchView(m.ly.FlagsInnerW) + "\n"
+	}
+
+	visTotal := len(m.visibleInputs)
+	if visTotal == 0 {
+		return searchPrefix + m.theme.Dim.Render("  No matching inputs (i/r/Esc to clear filters)")
+	}
+
+	vis := m.flagListRows()
+	if vis <= 0 {
+		return strings.TrimSuffix(searchPrefix, "\n")
 	}
 	end := m.flagScroll + vis
-	if end > total {
-		end = total
+	if end > visTotal {
+		end = visTotal
 	}
 
 	var sb strings.Builder
 	indent := m.theme.Whitespace.Render("  ")
 	for i := m.flagScroll; i < end; i++ {
-		fi, _ := m.inputAt(i)
+		rawIdx := m.visibleInputs[i]
+		fi, _ := m.inputAt(rawIdx)
 		cur := i == m.flagCursor && m.zone == ZoneFlags
 		edit := m.editing && cur
 		sb.WriteString(indent + fi.Render(cur, edit, m.ly.FlagsInnerW-3) + "\n")
 	}
 
 	content := sb.String()
-	if total > vis {
+	if visTotal > vis {
 		// Pad content to fill panel width minus scrollbar column so bar is at far right.
 		colW := m.ly.FlagsInnerW - 1
 		content = m.theme.Body.Width(colW).Render(content)
-		bar := scrollbar.Render(vis, total, m.flagScroll,
+		bar := scrollbar.Render(vis, visTotal, m.flagScroll,
 			m.theme.Scrollbar)
 		content = lipgloss.JoinHorizontal(lipgloss.Top, content, bar)
 	}
-	return content
+	return searchPrefix + content
 }
 
 func (m Model) cmdBarContent() string {
@@ -1224,17 +1438,23 @@ func windowText(s string, scroll, width int) string {
 }
 
 func (m Model) footerHints() string {
+	if m.treeM.IsSearching() || m.flagSearching {
+		return "Type to filter  │  ↑/↓: select  Enter: keep filter  Esc: cancel  │  Ctrl+C: quit"
+	}
 	if m.zone == ZoneFlags && m.editing {
 		return "Enter/Tab: confirm  │  Esc: cancel  │  Ctrl+C: quit"
 	}
 	common := "Tab: next zone"
 	switch m.zone {
 	case ZoneTree:
-		return common + "  │  ↑/↓: navigate  ←/→: collapse/expand  │  q: quit"
+		if m.treeM.HasFilter() {
+			return common + "  │  ↑/↓: navigate  /: search  Esc: clear  │  q: quit"
+		}
+		return common + "  │  ↑/↓: navigate  ←/→: collapse/expand  /: search  │  q: quit"
 	case ZoneDesc:
 		return common + "  │  ↑/↓: scroll  │  q: quit"
 	case ZoneFlags:
-		return common + "  │  ↑/↓: navigate  Enter: edit  Space: toggle bool  │  q: quit"
+		return common + "  │  ↑/↓: navigate  Enter: edit  /: search  i: local  r: required  │  q: quit"
 	case ZoneCommand:
 		return common + "  │  c: copy  Enter: paste  ←/→: scroll  │  q: quit"
 	}
@@ -1286,6 +1506,77 @@ func createArgInputs(specs []tree.ArgInfo) []flaginput.FlagInput {
 
 func (m Model) totalInputs() int {
 	return len(m.argInputs) + len(m.flagInputs)
+}
+
+func (m Model) rawInputIndex(visIdx int) (int, bool) {
+	if visIdx < 0 || visIdx >= len(m.visibleInputs) {
+		return -1, false
+	}
+	return m.visibleInputs[visIdx], true
+}
+
+func (m *Model) recomputeVisibleInputs() {
+	prevRaw, hadPrev := m.rawInputIndex(m.flagCursor)
+
+	total := m.totalInputs()
+	m.visibleInputs = m.visibleInputs[:0]
+	for rawIdx := range total {
+		fi, argIdx := m.inputAt(rawIdx)
+		if !m.inputMatchesFilters(fi, argIdx) {
+			continue
+		}
+		m.visibleInputs = append(m.visibleInputs, rawIdx)
+	}
+
+	// Preserve cursor on the same underlying input if it remains visible.
+	if hadPrev {
+		for visIdx, rawIdx := range m.visibleInputs {
+			if rawIdx == prevRaw {
+				m.flagCursor = visIdx
+				m.scrollFlags()
+				return
+			}
+		}
+	}
+	m.flagCursor = 0
+	m.flagScroll = 0
+	m.scrollFlags()
+}
+
+func (m Model) inputMatchesFilters(fi flaginput.FlagInput, argIdx int) bool {
+	if argIdx >= 0 {
+		spec := m.argSpecs[argIdx]
+		if m.requiredOnly && !spec.Required {
+			return false
+		}
+		if m.flagQuery != "" {
+			ok, _ := search.Match(m.flagQuery, spec.Name, spec.Raw)
+			return ok
+		}
+		return true
+	}
+
+	f := fi.Flag()
+	if m.hideInherited && f.Inherited {
+		return false
+	}
+	if m.requiredOnly && !f.Required {
+		return false
+	}
+	if m.flagQuery != "" {
+		short := ""
+		if f.Shorthand != "" {
+			short = "-" + f.Shorthand
+		}
+		if ok, _ := search.Match(m.flagQuery, f.Name, f.Shorthand, short, "--"+f.Name); ok {
+			return true
+		}
+		// Use contiguous substring matching for Usage prose so short queries
+		// do not match scattered letters across unrelated descriptions.
+		ok, _ := search.MatchSubstring(m.flagQuery, f.Usage)
+		return ok
+	}
+	return true
 }
 
 func (m Model) inputAt(idx int) (fi flaginput.FlagInput, argIdx int) {

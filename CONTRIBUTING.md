@@ -117,7 +117,8 @@ cobra-explorer/
 │   ├── clipboard/      # OS-specific clipboard support
 │   ├── theme/          # Visual themes and styles
 │   ├── layout/         # Panel sizing and responsive layout
-│   └── scrollbar/      # Custom scrollbar component
+│   ├── scrollbar/      # Custom scrollbar component
+│   └── search/         # Fuzzy/substring matcher and inline search bar
 ├── examples/
 │   └── basic/          # Example integration
 └── design/             # Design documents
