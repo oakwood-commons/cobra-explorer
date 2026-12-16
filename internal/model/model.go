@@ -42,6 +42,12 @@ type flagSuggestionsMsg struct {
 	suggestions []string
 }
 
+// copyResultMsg delivers the outcome of an asynchronous native clipboard write.
+type copyResultMsg struct {
+	cmdStr string
+	err    error
+}
+
 // commandDraft preserves a command's entered flags and positional arguments
 // across tree navigation within the same TUI session.
 type commandDraft struct {
@@ -52,6 +58,16 @@ type commandDraft struct {
 	argsErr    error
 	flagInputs []flaginput.FlagInput
 }
+
+// Clipboard copy feedback states.
+type copyState int
+
+const (
+	copyNone copyState = iota
+	copyOK
+	copyOSC52
+	copyFailed
+)
 
 // Model is the top-level Bubble Tea model.
 type Model struct {
@@ -90,7 +106,7 @@ type Model struct {
 	// Status.
 	binaryName  string
 	showHidden  bool
-	copied      bool
+	copyStatus  copyState
 	exitCommand string
 	width       int
 	height      int
@@ -104,6 +120,7 @@ type Options struct {
 	ThemeSet   bool
 	ShowHidden bool
 	ExcludeCmd *cobra.Command
+	Clipboard  clipboard.Clipboard // optional; defaults to clipboard.New()
 }
 
 // New creates a new Model.
@@ -127,11 +144,16 @@ func New(root *cobra.Command, opts Options) Model {
 		binaryName = root.Name()
 	}
 
+	clip := opts.Clipboard
+	if clip == nil {
+		clip = clipboard.New()
+	}
+
 	m := Model{
 		treeRoot:          treeRoot,
 		treeM:             tree.NewModel(treeRoot, th).SetFocused(true),
 		descVP:            viewport.New(viewport.WithWidth(80), viewport.WithHeight(10)),
-		clip:              clipboard.New(),
+		clip:              clip,
 		theme:             th,
 		binaryName:        binaryName,
 		showHidden:        opts.ShowHidden,
@@ -213,6 +235,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+
+	case copyResultMsg:
+		// Drop stale results if the user switched commands or edited flags
+		// while the clipboard command was running.
+		if m.built == nil || m.built.String() != msg.cmdStr {
+			return m, nil
+		}
+		switch {
+		case msg.err == nil:
+			m.copyStatus = copyOK
+		case errors.Is(msg.err, clipboard.ErrUnavailable):
+			m.copyStatus = copyOSC52
+		default:
+			m.copyStatus = copyFailed
+		}
+		m.clampCmdScroll()
+		// Always emit OSC 52 as well: complements native copy inside tmux/SSH
+		// and serves as a fallback when a native clipboard helper fails (e.g.
+		// stale DISPLAY over SSH).
+		return m, tea.SetClipboard(msg.cmdStr)
 
 	case tree.CommandHighlightedMsg:
 		m.selectNode(msg.Node)
@@ -303,6 +345,8 @@ func (m Model) handleFlags(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			} else {
 				m.built.SetFlag(fi.Flag().Name, fi.Value())
 			}
+			m.copyStatus = copyNone
+			m.clampCmdScroll()
 		}
 	}
 	return m, nil
@@ -369,6 +413,8 @@ func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.editing = false
 		m.editErr = ""
+		m.copyStatus = copyNone
+		m.clampCmdScroll()
 		m.syncDescViewport()
 	case "esc":
 		oldVal := ""
@@ -412,8 +458,21 @@ func (m Model) handleCmd(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	case "c":
 		if m.built != nil {
-			_ = m.clip.Write(m.built.String())
-			m.copied = true
+			cmdStr := m.built.String()
+			if !m.clip.Available() {
+				// No native clipboard tool (e.g. headless SSH or container):
+				// fall back immediately to terminal OSC 52 via Bubble Tea.
+				m.copyStatus = copyOSC52
+				m.clampCmdScroll()
+				return m, tea.SetClipboard(cmdStr)
+			}
+			clip := m.clip
+			return m, func() tea.Msg {
+				return copyResultMsg{
+					cmdStr: cmdStr,
+					err:    clip.Write(cmdStr),
+				}
+			}
 		}
 	case "l", "right":
 		m.cmdScroll++
@@ -448,7 +507,7 @@ func (m Model) cmdMaxScroll() int {
 		return 0
 	}
 	plain, _ := m.builtCmdParts()
-	maxScroll := lipgloss.Width(plain) - (m.cmdBarAvail() - m.copiedBadgeWidth())
+	maxScroll := lipgloss.Width(plain) - (m.cmdBarAvail() - m.copyBadgeWidth())
 	if maxScroll < 0 {
 		maxScroll = 0
 	}
@@ -520,7 +579,7 @@ func (m *Model) selectNode(node *tree.CommandNode) {
 	m.cmdScroll = 0
 	m.editing = false
 	m.editErr = ""
-	m.copied = false
+	m.copyStatus = copyNone
 
 	if m.width > 0 {
 		m.reflow()
@@ -579,6 +638,7 @@ func (m *Model) reflow() {
 func (m *Model) setZone(z int) {
 	m.zone = z
 	m.treeM = m.treeM.SetFocused(m.zone == ZoneTree)
+	m.clampCmdScroll()
 	m.syncDescViewport()
 }
 
@@ -671,6 +731,8 @@ func (m *Model) toggleBool(idx int) {
 	} else {
 		m.built.SetFlag(f.Name, fi.Value())
 	}
+	m.copyStatus = copyNone
+	m.clampCmdScroll()
 }
 
 func (m *Model) scrollFlags() {
@@ -1019,16 +1081,13 @@ func (m Model) cmdBarContent() string {
 
 	plain, styled := m.builtCmdParts()
 
-	// Reserve space at the right edge for the copied confirmation so it stays
+	// Reserve space at the right edge for the copy status badge so it stays
 	// visible regardless of the horizontal scroll position.
-	badge := ""
-	if m.zone == ZoneCommand && m.copied {
-		badge = "  " + m.theme.Success.Render("✓ Copied")
-	}
+	_, badge := m.copyBadge()
 
 	// Columns available for command text after the "> " prefix, the preview
-	// style's horizontal padding, and the (optional) copied badge.
-	avail := m.cmdBarAvail() - m.copiedBadgeWidth()
+	// style's horizontal padding, and the (optional) copy status badge.
+	avail := m.cmdBarAvail() - m.copyBadgeWidth()
 	if avail < 1 {
 		avail = 1
 	}
@@ -1046,13 +1105,32 @@ func (m Model) cmdBarContent() string {
 	return m.theme.CommandPreview.Render("> " + body + badge)
 }
 
-// copiedBadgeWidth returns the number of columns reserved on the right of the
-// command bar for the copied confirmation (0 when it is not showing).
-func (m Model) copiedBadgeWidth() int {
-	if m.zone == ZoneCommand && m.copied {
-		return 2 + lipgloss.Width("✓ Copied")
+func (m Model) copyBadge() (plain, styled string) {
+	if m.zone != ZoneCommand {
+		return "", ""
 	}
-	return 0
+	var label string
+	var style lipgloss.Style
+	switch m.copyStatus {
+	case copyNone:
+		return "", ""
+	case copyOK:
+		label, style = "✓ Copied", m.theme.Success
+	case copyOSC52:
+		label, style = "Sent (OSC 52)", m.theme.Success
+	case copyFailed:
+		label, style = "✗ Failed (OSC 52)", m.theme.Error
+	default:
+		return "", ""
+	}
+	return "  " + label, "  " + style.Render(label)
+}
+
+// copyBadgeWidth returns the number of columns reserved on the right of the
+// command bar for the copy status badge (0 when it is not showing).
+func (m Model) copyBadgeWidth() int {
+	plain, _ := m.copyBadge()
+	return lipgloss.Width(plain)
 }
 
 // builtCmdParts returns the command preview both as plain text (for width

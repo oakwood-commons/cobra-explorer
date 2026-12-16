@@ -14,7 +14,7 @@ An interactive TUI for any [Cobra](https://github.com/spf13/cobra)-based CLI app
 - **Command tree navigation** — Browse all commands and subcommands (including deprecated commands with strikethrough and notices) in an interactive tree
 - **Flag discovery** — See all flags with types, defaults, required/inherited badges, flag-group rules, and descriptions
 - **Command builder** — Assemble commands visually with type-aware, validated flag inputs (using each flag's shorthand form when available), positional argument inputs (`cmd.Use` placeholders, `ValidArgs`, and `cmd.Args` validation), live flag-group validation, and per-command session draft retention across tree navigation
-- **Clipboard copy** — Copy the assembled command string to your clipboard
+- **Clipboard copy** — Copy the assembled command string to your clipboard (native OS clipboard plus OSC 52 fallback for SSH/tmux/headless terminals, with honest copy status feedback)
 - **Zero-config integration** — Add to any Cobra CLI with a single line of code
 
 ## Installation

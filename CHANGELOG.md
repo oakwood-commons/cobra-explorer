@@ -43,6 +43,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Run native clipboard writes asynchronously in a `tea.Cmd`, report honest
+  copy status (`✓ Copied`, `Sent (OSC 52)`, or `✗ Failed (OSC 52)` with OSC 52
+  fallback via Bubble Tea on unavailable or failing native clipboards), clear
+  stale copy badges after flag or argument edits, select Linux clipboard helpers
+  by active session environment (WSL `win32yank.exe`/`clip.exe` before
+  `WAYLAND_DISPLAY` and `DISPLAY`) with 3s timeouts, and add a fallback stub so
+  non-Linux/macOS/Windows `GOOS` targets compile cleanly.
 - Migrated text and slice flag editing to `bubbles/v2/textinput` (rune-safe
   editing, word motion, and bracketed paste) and replaced byte-sliced truncation
   and horizontal command-bar windowing with display-width/grapheme-safe

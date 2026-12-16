@@ -15,7 +15,9 @@ func newPlatformClipboard() Clipboard {
 }
 
 func (c *darwinClipboard) Write(text string) error {
-	cmd := exec.CommandContext(context.Background(), "pbcopy")
+	ctx, cancel := context.WithTimeout(context.Background(), clipboardTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "pbcopy")
 	cmd.Stdin = strings.NewReader(text)
 	return cmd.Run()
 }

@@ -1,6 +1,13 @@
 package clipboard
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
+
+// clipboardTimeout bounds native clipboard helper invocations so a hung display
+// server or WSL bridge cannot stall background copy commands indefinitely.
+const clipboardTimeout = 3 * time.Second
 
 // Clipboard is the interface for system clipboard access.
 type Clipboard interface {

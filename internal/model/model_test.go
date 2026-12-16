@@ -1,6 +1,7 @@
 package model_test
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/oakwood-commons/cobra-explorer/internal/clipboard"
 	"github.com/oakwood-commons/cobra-explorer/internal/model"
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
 )
@@ -195,11 +197,14 @@ func TestCommandZone_EnterEmitsExitCommand(t *testing.T) {
 }
 
 func TestCommandZone_CopyShowsFeedback(t *testing.T) {
-	m := ready(fixtureRoot(), model.Options{})
+	m := ready(fixtureRoot(), model.Options{Clipboard: &mockClipboard{available: true}})
 	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "status")})
 	m = tm.(model.Model)
 
-	tm, _ = m.Update(key("c"))
+	tm, cmd := m.Update(key("c"))
+	m = tm.(model.Model)
+	require.NotNil(t, cmd)
+	tm, _ = m.Update(cmd())
 	m = tm.(model.Model)
 	assert.Contains(t, m.View().Content, "Copied")
 }
@@ -209,7 +214,7 @@ func TestCommandZone_CopyShowsFeedback(t *testing.T) {
 // scrolled to the start (the badge is pinned to the right, not appended to the
 // scrollable text).
 func TestCommandZone_CopyBadgeVisibleWhenOverflowed(t *testing.T) {
-	m := model.New(fixtureRoot(), model.Options{})
+	m := model.New(fixtureRoot(), model.Options{Clipboard: &mockClipboard{available: true}})
 	// Narrow terminal so the command string overflows the command bar.
 	tm, _ := m.Update(tea.WindowSizeMsg{Width: 40, Height: 20})
 	m = tm.(model.Model)
@@ -229,7 +234,10 @@ func TestCommandZone_CopyBadgeVisibleWhenOverflowed(t *testing.T) {
 	tm, _ = m.Update(key("0"))
 	m = tm.(model.Model)
 
-	tm, _ = m.Update(key("c"))
+	tm, cmd := m.Update(key("c"))
+	m = tm.(model.Model)
+	require.NotNil(t, cmd)
+	tm, _ = m.Update(cmd())
 	m = tm.(model.Model)
 
 	assert.Contains(t, m.View().Content, "Copied", "copied badge should be visible while scrolled to start")
@@ -1175,4 +1183,198 @@ func TestModel_NarrowTerminalBoundsCheck(t *testing.T) {
 			}
 		})
 	}
+}
+
+type mockClipboard struct {
+	available bool
+	writeErr  error
+	written   string
+}
+
+func (c *mockClipboard) Available() bool { return c.available }
+func (c *mockClipboard) Write(text string) error {
+	c.written = text
+	return c.writeErr
+}
+
+func TestCommandZone_CopyStatusAndOSC52(t *testing.T) {
+	t.Run("native clipboard success runs async, shows Copied, and emits OSC 52", func(t *testing.T) {
+		clip := &mockClipboard{available: true}
+		m := ready(fixtureRoot(), model.Options{Clipboard: clip})
+		tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "status")})
+		m = tm.(model.Model)
+
+		tm, writeCmd := m.Update(key("c"))
+		m = tm.(model.Model)
+		assert.Empty(t, clip.written, "Write must execute asynchronously in tea.Cmd, not inside Update")
+		require.NotNil(t, writeCmd)
+
+		tm, oscCmd := m.Update(writeCmd())
+		m = tm.(model.Model)
+		assert.Equal(t, "mycli status", clip.written)
+		require.NotNil(t, oscCmd)
+		assert.Equal(t, tea.SetClipboard("mycli status")(), oscCmd())
+		assert.Contains(t, m.View().Content, "✓ Copied")
+		assert.NotContains(t, m.View().Content, "OSC 52")
+	})
+
+	t.Run("unavailable clipboard falls back immediately to OSC 52 with honest badge", func(t *testing.T) {
+		clip := &mockClipboard{available: false, writeErr: clipboard.ErrUnavailable}
+		m := ready(fixtureRoot(), model.Options{Clipboard: clip})
+		tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "status")})
+		m = tm.(model.Model)
+
+		tm, oscCmd := m.Update(key("c"))
+		m = tm.(model.Model)
+		assert.Empty(t, clip.written, "should not call Write when unavailable")
+		require.NotNil(t, oscCmd)
+		assert.Equal(t, tea.SetClipboard("mycli status")(), oscCmd())
+		assert.Contains(t, m.View().Content, "Sent (OSC 52)")
+		assert.NotContains(t, m.View().Content, "✓ Copied")
+	})
+
+	t.Run("available clipboard returning ErrUnavailable falls back to OSC 52", func(t *testing.T) {
+		clip := &mockClipboard{available: true, writeErr: clipboard.ErrUnavailable}
+		m := ready(fixtureRoot(), model.Options{Clipboard: clip})
+		tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "status")})
+		m = tm.(model.Model)
+
+		tm, writeCmd := m.Update(key("c"))
+		m = tm.(model.Model)
+		require.NotNil(t, writeCmd)
+
+		tm, oscCmd := m.Update(writeCmd())
+		m = tm.(model.Model)
+		require.NotNil(t, oscCmd)
+		assert.Equal(t, tea.SetClipboard("mycli status")(), oscCmd())
+		assert.Contains(t, m.View().Content, "Sent (OSC 52)")
+	})
+
+	t.Run("native clipboard write failure shows error badge and falls back to OSC 52", func(t *testing.T) {
+		clip := &mockClipboard{available: true, writeErr: errors.New("display unavailable")}
+		m := ready(fixtureRoot(), model.Options{Clipboard: clip})
+		tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "status")})
+		m = tm.(model.Model)
+
+		tm, writeCmd := m.Update(key("c"))
+		m = tm.(model.Model)
+		require.NotNil(t, writeCmd)
+
+		tm, oscCmd := m.Update(writeCmd())
+		m = tm.(model.Model)
+		require.NotNil(t, oscCmd)
+		assert.Equal(t, tea.SetClipboard("mycli status")(), oscCmd())
+		view := m.View().Content
+		assert.Contains(t, view, "✗ Failed (OSC 52)")
+		assert.NotContains(t, view, "✓ Copied")
+	})
+
+	t.Run("stale async copy result ignored after command changes", func(t *testing.T) {
+		clip := &mockClipboard{available: true}
+		m := ready(fixtureRoot(), model.Options{Clipboard: clip})
+		tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "deploy")})
+		m = tm.(model.Model)
+
+		tm, _ = m.Update(key("tab")) // command zone
+		m = tm.(model.Model)
+		tm, writeCmd := m.Update(key("c"))
+		m = tm.(model.Model)
+		require.NotNil(t, writeCmd)
+		staleMsg := writeCmd() // captured for "mycli deploy"
+
+		// Edit flag before the async copy result arrives.
+		tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("enter"))
+		m = tm.(model.Model)
+		for _, r := range "prod" {
+			tm, _ = m.Update(key(string(r)))
+			m = tm.(model.Model)
+		}
+		tm, _ = m.Update(key("enter"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("tab"))
+		m = tm.(model.Model)
+
+		tm, oscCmd := m.Update(staleMsg)
+		m = tm.(model.Model)
+		assert.Nil(t, oscCmd)
+		assert.NotContains(t, m.View().Content, "✓ Copied")
+	})
+
+	t.Run("editing bool flag or positional arg clears stale Copied badge", func(t *testing.T) {
+		root := &cobra.Command{Use: "demo"}
+		setCmd := &cobra.Command{
+			Use:  "set [key]",
+			RunE: func(_ *cobra.Command, _ []string) error { return nil },
+		}
+		setCmd.Flags().BoolP("global", "g", false, "global config")
+		root.AddCommand(setCmd)
+
+		clip := &mockClipboard{available: true}
+		m := ready(root, model.Options{Clipboard: clip})
+		tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "set")})
+		m = tm.(model.Model)
+
+		// Copy in command zone.
+		tm, _ = m.Update(key("tab"))
+		m = tm.(model.Model)
+		tm, writeCmd := m.Update(key("c"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(writeCmd())
+		m = tm.(model.Model)
+		require.Contains(t, m.View().Content, "✓ Copied")
+
+		// Edit positional arg via Enter commit -> clears badge.
+		tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("enter"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("k"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("enter"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("tab"))
+		m = tm.(model.Model)
+		assert.NotContains(t, m.View().Content, "✓ Copied")
+
+		// Re-copy, then toggle bool flag via Space -> clears badge.
+		tm, writeCmd = m.Update(key("c"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(writeCmd())
+		m = tm.(model.Model)
+		require.Contains(t, m.View().Content, "✓ Copied")
+
+		tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("j"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(key(" "))
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("tab"))
+		m = tm.(model.Model)
+		assert.NotContains(t, m.View().Content, "✓ Copied")
+	})
+
+	t.Run("widest copy badge fits narrow 40x20 terminal bounds", func(t *testing.T) {
+		clip := &mockClipboard{available: true, writeErr: errors.New("boom")}
+		m := model.New(fixtureRoot(), model.Options{Clipboard: clip})
+		tm, _ := m.Update(tea.WindowSizeMsg{Width: 40, Height: 20})
+		m = tm.(model.Model)
+		tm, _ = m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "status")})
+		m = tm.(model.Model)
+
+		tm, writeCmd := m.Update(key("c"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(writeCmd())
+		m = tm.(model.Model)
+
+		view := m.View().Content
+		assert.Contains(t, view, "✗ Failed (OSC 52)")
+		lines := strings.Split(view, "\n")
+		assert.LessOrEqual(t, len(lines), 20)
+		for i, line := range lines {
+			assert.LessOrEqualf(t, lipgloss.Width(line), 40, "row %d exceeds 40 cols", i)
+		}
+	})
 }
