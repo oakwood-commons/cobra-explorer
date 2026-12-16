@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
 )
@@ -12,6 +13,7 @@ import (
 // Stepper handles count/int flags with increment/decrement.
 type Stepper struct {
 	flag    tree.FlagInfo
+	style   rowStyle
 	value   int
 	focused bool
 }
@@ -65,25 +67,25 @@ func (s *Stepper) HandleKey(msg tea.KeyPressMsg) FlagInput {
 
 func (s *Stepper) Validate() error { return nil }
 
+func (s *Stepper) applyRowStyle(rs rowStyle) { s.style = rs }
+
+func (s *Stepper) labelWidthNeeded() int { return lipgloss.Width(s.flag.Name) }
+
 func (s *Stepper) Render(isCursor, isEditing bool, maxWidth int) string {
 	f := s.flag
 
-	label := flagLabel(f)
+	label := s.style.formatFlag(f)
 
 	var valueDisplay string
 	if isEditing {
 		valueDisplay = fmt.Sprintf("[> %d +/- <]", s.value)
+		if s.style.themed {
+			valueDisplay = s.style.theme.Subheading.Render(valueDisplay)
+		}
 	} else {
 		valueDisplay = fmt.Sprintf("[%d +/-]", s.value)
 	}
 
-	line := label + " " + valueDisplay
-
-	if isCursor {
-		line = "> " + line
-	} else {
-		line = "  " + line
-	}
-
-	return truncateLine(line, maxWidth)
+	defVal, _ := strconv.Atoi(f.DefValue)
+	return s.style.renderRow(isCursor, isEditing, f.Required, s.value != defVal, label, valueDisplay, maxWidth)
 }

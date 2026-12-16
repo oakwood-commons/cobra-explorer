@@ -9,7 +9,8 @@ import (
 // Choice handles flags with a fixed set of valid values.
 type Choice struct {
 	flag     tree.FlagInfo
-	label    string // optional custom display label (used for positional args)
+	arg      *tree.ArgInfo // non-nil when rendering a positional argument slot
+	style    rowStyle
 	options  []string
 	selected int // index into options; -1 = none selected
 	focused  bool
@@ -75,15 +76,24 @@ func (c *Choice) HandleKey(msg tea.KeyPressMsg) FlagInput {
 
 func (c *Choice) Validate() error { return nil }
 
+func (c *Choice) applyRowStyle(rs rowStyle) { c.style = rs }
+
+func (c *Choice) labelWidthNeeded() int {
+	return argLabelWidthNeeded(c.arg, c.flag.Name)
+}
+
 func (c *Choice) Render(isCursor, isEditing bool, maxWidth int) string {
 	f := c.flag
 
-	label := c.label
-	if label == "" {
-		label = flagLabel(f)
+	var label string
+	if c.arg != nil {
+		label = c.style.formatArg(*c.arg)
+	} else {
+		label = c.style.formatFlag(f)
 	}
 
-	val := c.Value()
+	explicit := c.Value()
+	val := explicit
 	if val == "" && f.DefValue != "" {
 		val = f.DefValue
 	}
@@ -92,19 +102,14 @@ func (c *Choice) Render(isCursor, isEditing bool, maxWidth int) string {
 	switch {
 	case isEditing:
 		valueDisplay = "[" + val + " v]"
+		if c.style.themed {
+			valueDisplay = c.style.theme.Subheading.Render(valueDisplay)
+		}
 	case val != "":
 		valueDisplay = "[" + val + "]"
 	default:
 		valueDisplay = "[        v]"
 	}
 
-	line := label + " " + valueDisplay
-
-	if isCursor {
-		line = "> " + line
-	} else {
-		line = "  " + line
-	}
-
-	return truncateLine(line, maxWidth)
+	return c.style.renderRow(isCursor, isEditing, f.Required, explicit != "", label, valueDisplay, maxWidth)
 }

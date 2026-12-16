@@ -566,6 +566,8 @@ func (m *Model) selectNode(node *tree.CommandNode) {
 			m.argsErr = m.built.ArgsError()
 			m.flagInputs = createFlagInputs(node)
 		}
+		labelW := flaginput.ComputeLabelWidth(m.argInputs, m.flagInputs)
+		flaginput.ApplyStyle(m.theme, labelW, m.argInputs, m.flagInputs)
 	} else {
 		m.built = nil
 		m.argSpecs = nil
@@ -807,7 +809,7 @@ func (m Model) View() tea.View {
 		}
 		placed := lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center,
 			m.theme.Warning.Render(msg),
-			lipgloss.WithWhitespaceStyle(lipgloss.NewStyle().Background(m.theme.BackgroundColor())))
+			lipgloss.WithWhitespaceStyle(m.theme.Whitespace))
 		return newAltView(placed)
 	}
 
@@ -857,7 +859,7 @@ func (m Model) headerBar() string {
 		pill = ansi.Truncate(pill, m.width, "")
 	}
 	return lipgloss.PlaceHorizontal(m.width, lipgloss.Left, pill,
-		lipgloss.WithWhitespaceStyle(lipgloss.NewStyle().Background(m.theme.BackgroundColor())))
+		lipgloss.WithWhitespaceStyle(m.theme.Whitespace))
 }
 
 // borderedPanel sizes content to exact inner dimensions, then wraps in a border.
@@ -875,7 +877,7 @@ func (m Model) borderedPanel(focused bool, w, h int, content string) string {
 	clipped := strings.Join(rawLines, "\n")
 
 	placed := lipgloss.Place(w, h, lipgloss.Left, lipgloss.Top, clipped,
-		lipgloss.WithWhitespaceStyle(lipgloss.NewStyle().Background(m.theme.BackgroundColor())))
+		lipgloss.WithWhitespaceStyle(m.theme.Whitespace))
 
 	// Guard against any extra lines from Place.
 	lines := strings.Split(placed, "\n")
@@ -1055,11 +1057,12 @@ func (m Model) flagsBody() string {
 	}
 
 	var sb strings.Builder
+	indent := m.theme.Whitespace.Render("  ")
 	for i := m.flagScroll; i < end; i++ {
 		fi, _ := m.inputAt(i)
 		cur := i == m.flagCursor && m.zone == ZoneFlags
 		edit := m.editing && cur
-		sb.WriteString("  " + fi.Render(cur, edit, m.ly.FlagsInnerW-3) + "\n")
+		sb.WriteString(indent + fi.Render(cur, edit, m.ly.FlagsInnerW-3) + "\n")
 	}
 
 	content := sb.String()

@@ -4,7 +4,6 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 
 	"github.com/oakwood-commons/cobra-explorer/internal/theme"
 )
@@ -179,8 +178,7 @@ func (m Model) renderNode(node *CommandNode) string {
 	rendered := style.Render(indent + icon + label + suffix)
 	// Pad the row to full width using the theme background so trailing space
 	// matches the panel surface instead of the terminal default.
-	return lipgloss.NewStyle().
-		Background(m.theme.Base.GetBackground()).
+	return m.theme.Whitespace.
 		Width(m.width).
 		MaxWidth(m.width).
 		Render(rendered)

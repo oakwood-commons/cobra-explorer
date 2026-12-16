@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Lower `go.mod` minimum Go version from `1.27.1` to `1.26.0` (matching the
+  Bubble Tea v2 dependency floor) and update `README.md` accordingly.
+- Theme flag and argument input rows dynamically: precompute `Theme.Whitespace`
+  (removing all inline `lipgloss.NewStyle()` calls from `View` paths), size the
+  flag/arg label column to the longest name in the command (`16..28` cols),
+  mark required flags/arguments with `*`, style active overrides separately from
+  dimmed defaults, and theme `bubbles/v2/textinput` colors so editing stays
+  legible on light and transparent themes.
 - Render the Bubble Tea TUI to `stderr` instead of `stdout` so shell wrappers
   such as `cmd=$(mycli explore)` capture only the built command string without
   ANSI/TUI escape sequences.
@@ -35,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- Duplicate top-level `doc/themes/terminal.tape` and
+  `doc/themes/terminal-light.tape` (canonical per-theme tapes live under
+  `doc/themes/tapes/`).
 - **Breaking:** in-TUI command execution. The `WithExecution` option and the
   internal `executor` package are gone, along with the full-screen output view.
   `Enter` in the command bar now always hands the built command back to the

@@ -2,6 +2,7 @@ package flaginput
 
 import (
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
 )
@@ -9,6 +10,7 @@ import (
 // Toggle handles boolean flags.
 type Toggle struct {
 	flag  tree.FlagInfo
+	style rowStyle
 	value bool
 }
 
@@ -57,23 +59,20 @@ func (t *Toggle) HandleKey(msg tea.KeyPressMsg) FlagInput {
 
 func (t *Toggle) Validate() error { return nil }
 
+func (t *Toggle) applyRowStyle(rs rowStyle) { t.style = rs }
+
+func (t *Toggle) labelWidthNeeded() int { return lipgloss.Width(t.flag.Name) }
+
 func (t *Toggle) Render(isCursor, _ bool, maxWidth int) string {
 	f := t.flag
 
-	label := flagLabel(f)
+	label := t.style.formatFlag(f)
 
 	check := "[ ]"
 	if t.value {
 		check = "[x]"
 	}
 
-	line := label + " " + check
-
-	if isCursor {
-		line = "> " + line
-	} else {
-		line = "  " + line
-	}
-
-	return truncateLine(line, maxWidth)
+	isOverridden := (f.DefValue == "true" && !t.value) || (f.DefValue != "true" && t.value)
+	return t.style.renderRow(isCursor, false, f.Required, isOverridden, label, check, maxWidth)
 }

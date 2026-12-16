@@ -16,8 +16,9 @@ import (
 // (comma-preserving, multi-element) flags.
 type SliceInput struct {
 	flag      tree.FlagInfo
-	label     string // optional custom display label (used for positional args)
-	arrayMode bool   // true for pflag stringArray (preserves literal commas in items)
+	arg       *tree.ArgInfo // non-nil when rendering a positional argument slot
+	style     rowStyle
+	arrayMode bool // true for pflag stringArray (preserves literal commas in items)
 	values    []string
 	input     textinput.Model
 	focused   bool
@@ -126,35 +127,42 @@ func (s *SliceInput) HandlePaste(msg tea.PasteMsg) FlagInput {
 
 func (s *SliceInput) Validate() error { return nil }
 
+func (s *SliceInput) applyRowStyle(rs rowStyle) {
+	s.style = rs
+	if rs.themed {
+		s.input.SetStyles(textInputStylesFromTheme(rs.theme))
+	}
+}
+
+func (s *SliceInput) labelWidthNeeded() int {
+	return argLabelWidthNeeded(s.arg, s.flag.Name)
+}
+
 func (s *SliceInput) Render(isCursor, isEditing bool, maxWidth int) string {
 	f := s.flag
 
-	label := s.label
-	if label == "" {
-		label = flagLabel(f)
+	var label string
+	if s.arg != nil {
+		label = s.style.formatArg(*s.arg)
+	} else {
+		label = s.style.formatFlag(f)
 	}
 
 	var valueDisplay string
+	valueIsSet := false
 	switch {
 	case isEditing:
 		valueDisplay = s.renderEditValue(label, maxWidth)
 	case len(s.values) > 0:
 		valueDisplay = "[" + strings.Join(s.values, s.displaySep()) + "]"
+		valueIsSet = true
 	case cleanSliceDefValue(f.DefValue) != "":
 		valueDisplay = "[" + cleanSliceDefValue(f.DefValue) + "]"
 	default:
 		valueDisplay = "[        ]"
 	}
 
-	line := label + " " + valueDisplay
-
-	if isCursor {
-		line = "> " + line
-	} else {
-		line = "  " + line
-	}
-
-	return truncateLine(line, maxWidth)
+	return s.style.renderRow(isCursor, isEditing, f.Required, valueIsSet, label, valueDisplay, maxWidth)
 }
 
 // renderEditValue renders committed items alongside the live edit buffer,
@@ -168,11 +176,14 @@ func (s *SliceInput) renderEditValue(label string, maxWidth int) string {
 
 	ti := s.input
 	if maxWidth <= 0 {
+		if s.style.themed {
+			return s.style.theme.Subheading.Render("[") + s.style.theme.Heading.Render(existing) + ti.View() + s.style.theme.Subheading.Render("]")
+		}
 		return "[" + existing + ti.View() + "]"
 	}
 
-	// Space available inside "[" and "]": total - cursor(2) - label - space(1) - brackets(2).
-	innerAvail := maxWidth - lipgloss.Width(label) - 5
+	// Space available inside "[" and "]": total - cursor(2) - label - reqMark(1) - space(1) - brackets(2).
+	innerAvail := maxWidth - lipgloss.Width(label) - 6
 	if innerAvail < 2 {
 		innerAvail = 2
 	}
@@ -203,6 +214,9 @@ func (s *SliceInput) renderEditValue(label string, maxWidth int) string {
 	ti.SetWidth(tiWidth)
 	ti.SetCursor(ti.Position())
 
+	if s.style.themed {
+		return s.style.theme.Subheading.Render("[") + s.style.theme.Heading.Render(existing) + ti.View() + s.style.theme.Subheading.Render("]")
+	}
 	return "[" + existing + ti.View() + "]"
 }
 

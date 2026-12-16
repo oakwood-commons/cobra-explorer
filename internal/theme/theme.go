@@ -62,6 +62,8 @@ type Theme struct {
 	// Base fills the UI background and provides the default text color. It is
 	// used to paint gaps and whitespace so the surface color is uniform.
 	Base lipgloss.Style
+	// Whitespace paints pure background fill for layout gaps and row padding.
+	Whitespace lipgloss.Style
 	// Body styles scrollable body text (descriptions, command output).
 	Body lipgloss.Style
 
@@ -110,6 +112,8 @@ func New(p Palette) Theme {
 	base := lipgloss.NewStyle().
 		Background(p.Background).
 		Foreground(p.Foreground)
+	whitespace := lipgloss.NewStyle().
+		Background(p.Background)
 
 	// fg returns a style with the given foreground on the palette background.
 	fg := func(c color.Color) lipgloss.Style {
@@ -132,9 +136,10 @@ func New(p Palette) Theme {
 		Padding(0, 1)
 
 	return Theme{
-		Name: p.Name,
-		Base: base,
-		Body: base,
+		Name:       p.Name,
+		Base:       base,
+		Whitespace: whitespace,
+		Body:       base,
 
 		PanelBorder:        panel(p.Border),
 		PanelBorderFocused: panel(p.BorderActive),

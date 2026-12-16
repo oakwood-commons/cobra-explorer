@@ -7,11 +7,13 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/oakwood-commons/cobra-explorer/internal/builder"
 	"github.com/oakwood-commons/cobra-explorer/internal/flaginput"
+	"github.com/oakwood-commons/cobra-explorer/internal/theme"
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
 )
 
@@ -700,4 +702,83 @@ func TestNewArg_DispatchAndRender(t *testing.T) {
 		assert.Equal(t, "a.go,b.go", fi.Value())
 		assert.Contains(t, fi.Render(false, false, 80), "<files...>")
 	})
+}
+
+func TestComputeLabelWidthAndApplyStyle(t *testing.T) {
+	shortFlag := flaginput.New(tree.FlagInfo{Name: "port", Shorthand: "p", Type: "int", DefValue: "8080"})
+	longFlag := flaginput.New(tree.FlagInfo{Name: "max-concurrent-requests", Type: "int", Required: true})
+	veryLongFlag := flaginput.New(tree.FlagInfo{Name: "this-flag-name-exceeds-twenty-eight-characters", Type: "string"})
+	longVarArg := flaginput.NewArg(tree.ArgInfo{Name: "source-directory", Required: true, Variadic: true})
+
+	assert.Equal(t, 16, flaginput.ComputeLabelWidth([]flaginput.FlagInput{shortFlag}))
+	assert.Equal(t, 23, flaginput.ComputeLabelWidth([]flaginput.FlagInput{shortFlag, longFlag}))
+	assert.Equal(t, 28, flaginput.ComputeLabelWidth([]flaginput.FlagInput{veryLongFlag}))
+	// "<source-directory...>" is 21 chars wide -> width needed is 21-2 = 19 (> 16).
+	assert.Equal(t, 19, flaginput.ComputeLabelWidth([]flaginput.FlagInput{longVarArg}))
+
+	// Apply light theme across arg + shorthand flag + required flag and verify
+	// exact column alignment for "[" and exact "*" placement after the label.
+	group := []flaginput.FlagInput{longVarArg, shortFlag, longFlag}
+	labelW := flaginput.ComputeLabelWidth(group)
+	flaginput.ApplyStyle(theme.Light(), labelW, group)
+
+	argPlain := ansi.Strip(longVarArg.Render(false, false, 80))
+	shortPlain := ansi.Strip(shortFlag.Render(false, false, 80))
+	reqPlain := ansi.Strip(longFlag.Render(true, false, 80))
+
+	assert.Equal(t, strings.Index(shortPlain, "["), strings.Index(argPlain, "["),
+		"variadic arg and shorthand flag must align at the same value column")
+	assert.Equal(t, strings.Index(shortPlain, "["), strings.Index(reqPlain, "["),
+		"required flag and optional flag must align at the same value column")
+	assert.Contains(t, reqPlain, "--max-concurrent-requests* [",
+		"required marker '*' must appear immediately after the padded label")
+	assert.Contains(t, shortPlain, "8080")
+
+	// Narrow-width themed editing for TextInput and SliceInput stays within maxWidth.
+	longFlag = longFlag.Focus()
+	longFlag = typeString(longFlag, "42")
+	assert.LessOrEqual(t, lipgloss.Width(longFlag.Render(true, true, 30)), 30)
+
+	sliceFI := flaginput.New(tree.FlagInfo{Name: "tags", Type: "stringSlice"})
+	flaginput.ApplyStyle(theme.Light(), 16, []flaginput.FlagInput{sliceFI})
+	sliceFI = sliceFI.Focus()
+	sliceFI = typeString(sliceFI, "alpha")
+	sliceFI = sliceFI.HandleKey(key(","))
+	sliceFI = typeString(sliceFI, "beta")
+	assert.LessOrEqual(t, lipgloss.Width(sliceFI.Render(true, true, 30)), 30)
+
+	// Per-widget themed render checks: Toggle (DefValue true vs false), Choice, Stepper (non-zero default).
+	togDefTrue := flaginput.New(tree.FlagInfo{Name: "color", Type: "bool", DefValue: "true"})
+	choiceFI := flaginput.New(tree.FlagInfo{Name: "env", Type: "string", ValidValues: []string{"dev", "prod"}, DefValue: "dev"})
+	stepDefNonZero := flaginput.New(tree.FlagInfo{Name: "verbosity", Type: "count", DefValue: "2"})
+	widgets := []flaginput.FlagInput{togDefTrue, choiceFI, stepDefNonZero}
+	flaginput.ApplyStyle(theme.Default(), 16, widgets)
+
+	// Toggle with DefValue="true": unchanged renders dim, toggled off renders highlighted (differs from default styling).
+	togUnchanged := togDefTrue.Render(false, false, 80)
+	togDefTrue = togDefTrue.SetValue("false")
+	togOverridden := togDefTrue.Render(false, false, 80)
+	assert.NotEqual(t, togUnchanged, togOverridden)
+	assert.Contains(t, ansi.Strip(togOverridden), "[ ]")
+
+	// Choice: default vs explicitly selected vs editing.
+	choiceDefault := choiceFI.Render(false, false, 80)
+	choiceFI = choiceFI.SetValue("prod")
+	choiceSelected := choiceFI.Render(false, false, 80)
+	assert.NotEqual(t, choiceDefault, choiceSelected)
+	assert.Contains(t, ansi.Strip(choiceFI.Render(true, true, 80)), "[prod v]")
+
+	// Stepper with non-zero default: unchanged at DefValue="2" vs incremented to 3.
+	stepUnchanged := stepDefNonZero.Render(false, false, 80)
+	stepDefNonZero = stepDefNonZero.HandleKey(key("+"))
+	stepOverridden := stepDefNonZero.Render(false, false, 80)
+	assert.NotEqual(t, stepUnchanged, stepOverridden)
+	assert.Contains(t, ansi.Strip(stepOverridden), "[3 +/-]")
+
+	// Transparent "terminal" theme keeps no opaque background escapes on surface cells.
+	termTheme, ok := theme.Get("terminal")
+	require.True(t, ok)
+	termFlag := flaginput.New(tree.FlagInfo{Name: "host", Type: "string", DefValue: "localhost"})
+	flaginput.ApplyStyle(termTheme, 16, []flaginput.FlagInput{termFlag})
+	assert.NotContains(t, termFlag.Render(false, false, 80), "48;")
 }

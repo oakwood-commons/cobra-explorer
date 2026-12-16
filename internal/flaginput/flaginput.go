@@ -5,12 +5,171 @@ import (
 	"strconv"
 	"time"
 
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/oakwood-commons/cobra-explorer/internal/theme"
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
 )
+
+const (
+	defaultLabelWidth = 16
+	maxLabelWidth     = 28
+)
+
+// rowStyle holds optional visual configuration applied to a FlagInput.
+// Its zero value renders plain unstyled text with defaultLabelWidth (16).
+type rowStyle struct {
+	theme      theme.Theme
+	themed     bool
+	labelWidth int
+}
+
+func (rs rowStyle) width() int {
+	if rs.labelWidth > 0 {
+		return rs.labelWidth
+	}
+	return defaultLabelWidth
+}
+
+func (rs rowStyle) formatFlag(f tree.FlagInfo) string {
+	w := rs.width()
+	if f.Shorthand != "" {
+		return fmt.Sprintf("-%s, --%-*s", f.Shorthand, w, f.Name)
+	}
+	return fmt.Sprintf("    --%-*s", w, f.Name)
+}
+
+func argToken(arg tree.ArgInfo) string {
+	if arg.Raw != "" {
+		return arg.Raw
+	}
+	name := arg.Name
+	if arg.Variadic {
+		name += "..."
+	}
+	if arg.Required {
+		return "<" + name + ">"
+	}
+	return "[" + name + "]"
+}
+
+func (rs rowStyle) formatArg(arg tree.ArgInfo) string {
+	// Align with formatFlag ("    --" + w cols -> "    " + (w+2) cols).
+	return fmt.Sprintf("    %-*s", rs.width()+2, argToken(arg))
+}
+
+func (rs rowStyle) renderRow(isCursor, isEditing, required, valueIsSet bool, label, valueDisplay string, maxWidth int) string {
+	prefix := "  "
+	if isCursor {
+		prefix = "> "
+	}
+	reqMark := " "
+	if required {
+		reqMark = "*"
+	}
+	sep := " "
+	if rs.themed {
+		if isCursor {
+			prefix = rs.theme.Subheading.Render(prefix)
+			label = rs.theme.Heading.Render(label)
+		} else {
+			prefix = rs.theme.Body.Render(prefix)
+			label = rs.theme.Body.Render(label)
+		}
+		if required {
+			reqMark = rs.theme.Warning.Render("*")
+		} else {
+			reqMark = rs.theme.Whitespace.Render(" ")
+		}
+		sep = rs.theme.Whitespace.Render(" ")
+		if !isEditing {
+			if valueIsSet {
+				valueDisplay = rs.theme.Heading.Render(valueDisplay)
+			} else {
+				valueDisplay = rs.theme.Dim.Render(valueDisplay)
+			}
+		}
+	}
+	line := prefix + label + reqMark + sep + valueDisplay
+	return truncateLine(line, maxWidth)
+}
+
+func textInputStylesFromTheme(th theme.Theme) textinput.Styles {
+	st := textinput.StyleState{
+		Text:        th.Body,
+		Placeholder: th.Dim,
+		Suggestion:  th.Dim,
+		Prompt:      th.Body,
+	}
+	return textinput.Styles{
+		Focused: st,
+		Blurred: st,
+		Cursor: textinput.CursorStyle{
+			Color: th.Subheading.GetForeground(),
+			Shape: tea.CursorBlock,
+			Blink: false,
+		},
+	}
+}
+
+type styleable interface {
+	applyRowStyle(rs rowStyle)
+	labelWidthNeeded() int
+}
+
+// ComputeLabelWidth returns a dynamic flag/argument column width derived from
+// the longest rendered label in groups, clamped to [defaultLabelWidth, maxLabelWidth].
+func ComputeLabelWidth(groups ...[]FlagInput) int {
+	w := defaultLabelWidth
+	for _, group := range groups {
+		for _, fi := range group {
+			var n int
+			if s, ok := fi.(styleable); ok {
+				n = s.labelWidthNeeded()
+			} else {
+				n = lipgloss.Width(fi.Flag().Name)
+			}
+			if n > w {
+				w = n
+			}
+		}
+	}
+	if w > maxLabelWidth {
+		w = maxLabelWidth
+	}
+	return w
+}
+
+func argLabelWidthNeeded(arg *tree.ArgInfo, flagName string) int {
+	if arg == nil {
+		return lipgloss.Width(flagName)
+	}
+	// formatArg gives width()+2 columns to argToken because it omits "--".
+	n := lipgloss.Width(argToken(*arg)) - 2
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+// ApplyStyle applies a theme and aligned label width to every FlagInput in groups.
+func ApplyStyle(th theme.Theme, labelWidth int, groups ...[]FlagInput) {
+	rs := rowStyle{
+		theme:      th,
+		themed:     true,
+		labelWidth: labelWidth,
+	}
+	for _, group := range groups {
+		for _, fi := range group {
+			if s, ok := fi.(styleable); ok {
+				s.applyRowStyle(rs)
+			}
+		}
+	}
+}
 
 // Suggester is optionally implemented by inputs that support inline
 // autocomplete suggestions (such as TextInput).
@@ -111,18 +270,18 @@ func NewArg(arg tree.ArgInfo) FlagInput {
 		Required:    arg.Required,
 		ValidValues: arg.ValidValues,
 	}
-	lbl := argLabel(arg)
+	argCopy := arg
 	switch {
 	case arg.Variadic:
 		fi.Type = "stringSlice"
 		s := newSliceInput(fi)
-		s.label = lbl
+		s.arg = &argCopy
 		return s
 	case len(arg.ValidValues) > 0:
-		return &Choice{flag: fi, options: arg.ValidValues, selected: -1, label: lbl}
+		return &Choice{flag: fi, options: arg.ValidValues, selected: -1, arg: &argCopy}
 	default:
 		t := newTextInput(fi, nil)
-		t.label = lbl
+		t.arg = &argCopy
 		return t
 	}
 }
@@ -137,29 +296,6 @@ func truncateLine(s string, maxWidth int) string {
 		return ansi.Truncate(s, maxWidth, "")
 	}
 	return ansi.Truncate(s, maxWidth, "...")
-}
-
-func flagLabel(f tree.FlagInfo) string {
-	if f.Shorthand != "" {
-		return fmt.Sprintf("-%s, --%-16s", f.Shorthand, f.Name)
-	}
-	return fmt.Sprintf("    --%-16s", f.Name)
-}
-
-func argLabel(arg tree.ArgInfo) string {
-	tok := arg.Raw
-	if tok == "" {
-		name := arg.Name
-		if arg.Variadic {
-			name += "..."
-		}
-		if arg.Required {
-			tok = "<" + name + ">"
-		} else {
-			tok = "[" + name + "]"
-		}
-	}
-	return fmt.Sprintf("    %-18s", tok)
 }
 
 // ValidateInt checks if a string is a valid signed 64-bit integer.

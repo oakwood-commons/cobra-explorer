@@ -15,7 +15,8 @@ import (
 type TextInput struct {
 	flag      tree.FlagInfo
 	validator Validator
-	label     string // optional custom display label (used for positional args)
+	arg       *tree.ArgInfo // non-nil when rendering a positional argument slot
+	style     rowStyle
 	value     string
 	input     textinput.Model
 	focused   bool
@@ -110,45 +111,56 @@ func (t *TextInput) Validate() error {
 	return t.validator(t.value)
 }
 
+func (t *TextInput) applyRowStyle(rs rowStyle) {
+	t.style = rs
+	if rs.themed {
+		t.input.SetStyles(textInputStylesFromTheme(rs.theme))
+	}
+}
+
+func (t *TextInput) labelWidthNeeded() int {
+	return argLabelWidthNeeded(t.arg, t.flag.Name)
+}
+
 func (t *TextInput) Render(isCursor, isEditing bool, maxWidth int) string {
 	f := t.flag
 
-	label := t.label
-	if label == "" {
-		label = flagLabel(f)
+	var label string
+	if t.arg != nil {
+		label = t.style.formatArg(*t.arg)
+	} else {
+		label = t.style.formatFlag(f)
 	}
 
 	var valueDisplay string
+	valueIsSet := false
 	switch {
 	case isEditing:
 		// Work on a local value copy so Render stays pure.
 		ti := t.input
 		if maxWidth > 0 {
-			// Overhead outside brackets: cursor prefix (2) + label + space (1).
+			// Overhead outside brackets: cursor(2) + label + reqMark(1) + space(1).
 			// Inside brackets: 2 bracket cols + 1 trailing cursor col in bubbles.
-			innerW := maxWidth - lipgloss.Width(label) - 3 - 3
+			innerW := maxWidth - lipgloss.Width(label) - 4 - 3
 			if innerW < 1 {
 				innerW = 1
 			}
 			ti.SetWidth(innerW)
 			ti.SetCursor(ti.Position())
 		}
-		valueDisplay = "[" + ti.View() + "]"
+		if t.style.themed {
+			valueDisplay = t.style.theme.Subheading.Render("[") + ti.View() + t.style.theme.Subheading.Render("]")
+		} else {
+			valueDisplay = "[" + ti.View() + "]"
+		}
 	case t.value != "":
 		valueDisplay = "[" + t.value + "]"
+		valueIsSet = true
 	case f.DefValue != "" && f.DefValue != "0" && f.DefValue != "false" && f.DefValue != "[]":
 		valueDisplay = "[" + f.DefValue + "]"
 	default:
 		valueDisplay = "[        ]"
 	}
 
-	line := label + " " + valueDisplay
-
-	if isCursor {
-		line = "> " + line
-	} else {
-		line = "  " + line
-	}
-
-	return truncateLine(line, maxWidth)
+	return t.style.renderRow(isCursor, isEditing, f.Required, valueIsSet, label, valueDisplay, maxWidth)
 }
