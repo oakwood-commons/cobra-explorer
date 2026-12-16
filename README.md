@@ -216,14 +216,14 @@ only the focused zone responds to arrow keys and `Enter`.
 | `←`/`h` | Tree | Collapse, or go to parent if already collapsed |
 | `Enter` | Tree | Select a runnable command (or expand a group) |
 | `Home` / `End` | Tree | Jump to first / last command |
-| `/` | Tree | Fuzzy-search commands by name, path, alias, or short description (`Enter` keeps filter, `Esc` clears) |
-| `Esc` | Tree (filtered) | Clear the active command search filter |
+| `/` | Tree | Fuzzy-search commands by name, path, alias, or short description (`Enter` applies search, `Esc` cancels/clears) |
+| `Esc` | Tree (filtered) | Clear the active command search |
 | `↑`/`k`, `↓`/`j` | Description | Scroll the description text |
 | `↑`/`k`, `↓`/`j` | Flags / Args | Move between positional arguments and flags |
-| `/` | Flags / Args | Fuzzy-search arguments and flags by name, shorthand, or usage (`Enter` keeps filter, `Esc` clears) |
+| `/` | Flags / Args | Fuzzy-search arguments and flags by name, shorthand, or usage (`Enter` applies search, `Esc` cancels/clears) |
 | `i` | Flags / Args | Toggle inherited (global) flags on or off (persists across commands) |
 | `r` | Flags / Args | Toggle required-only (`*`) inputs (resets on command switch) |
-| `Esc` | Flags / Args (filtered) | Clear active flag search and filters (`i`/`r`/`/`) |
+| `Esc` | Flags / Args (filtered) | Clear active flag search first, then active `i`/`r` filters |
 | `PgUp`/`Ctrl+U`, `PgDn`/`Ctrl+D` | Flags / Args | Scroll long flag or argument details |
 | `Space` | Flag (bool) | Toggle the flag |
 | `+` / `-` | Flag (count) | Increment / decrement a count flag directly |

@@ -42,7 +42,7 @@ func NewModel(root *CommandNode, th theme.Theme) Model {
 		cursor:      root,
 		expanded:    map[string]bool{pathKey(root): true},
 		theme:       th,
-		searchInput: search.NewInput("filter commands...", th),
+		searchInput: search.NewInput("search commands...", th),
 	}
 	m.recomputeVisible()
 	return m

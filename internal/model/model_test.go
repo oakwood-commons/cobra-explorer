@@ -1418,9 +1418,11 @@ func TestModel_TreeSearchCapturesShortcutsAndKeepsFilter(t *testing.T) {
 	assert.Contains(t, view, "Commands [/q]")
 	assert.Contains(t, view, "--sql")
 
-	// Ctrl+C still quits even while tree search is open.
+	// Ctrl+C still quits even while tree search is open; returning to filtered
+	// tree shows "Esc: clear search" in the footer.
 	tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
 	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "Esc: clear search")
 	tm, _ = m.Update(key("/"))
 	m = tm.(model.Model)
 	_, quitCmd := m.Update(key("ctrl+c"))
@@ -1484,17 +1486,22 @@ func TestModel_FlagsSearchAndFilterToggles(t *testing.T) {
 	m = tm.(model.Model)
 	assert.Contains(t, m.View().Content, "--port")
 
-	// Open '/' flag search, type "port" (typing 'q' would not quit), press Enter to keep filter.
+	// Open '/' flag search, type "port" (typing 'q' would not quit), press Enter to apply search.
 	tm, _ = m.Update(key("/"))
 	m = tm.(model.Model)
 	for _, r := range "port" {
 		tm, _ = m.Update(key(string(r)))
 		m = tm.(model.Model)
 	}
+	typingView := m.View().Content
+	assert.Contains(t, typingView, "Type to search")
+	assert.Contains(t, typingView, "Enter: apply search")
+	assert.Contains(t, typingView, "Esc: cancel search")
 	tm, _ = m.Update(key("enter"))
 	m = tm.(model.Model)
 	view = m.View().Content
 	assert.Contains(t, view, "[/port]")
+	assert.Contains(t, view, "Esc: clear search", "tiered Esc hint should name search while search query is active")
 	assert.Contains(t, view, "--port")
 	assert.NotContains(t, view, "--name")
 
@@ -1509,10 +1516,12 @@ func TestModel_FlagsSearchAndFilterToggles(t *testing.T) {
 	m = tm.(model.Model)
 	assert.Contains(t, m.View().Content, "-p 9090")
 
-	// Esc clears flag search while keeping the entered -p 9090 value.
+	// Esc clears flag search while keeping the entered -p 9090 value; with sticky
+	// [local] still active, the tiered footer hint switches to "Esc: clear filters".
 	tm, _ = m.Update(key("esc"))
 	m = tm.(model.Model)
 	assert.NotContains(t, m.View().Content, "[/port]")
+	assert.Contains(t, m.View().Content, "Esc: clear filters")
 	assert.Contains(t, m.View().Content, "-p 9090")
 
 	// Switch to another command ("other"): hideInherited ('i') persists across commands,
@@ -1546,9 +1555,10 @@ func TestModel_FlagSearchZeroMatchesKeepsZoneFocusable(t *testing.T) {
 		tm, _ = m.Update(key(string(r)))
 		m = tm.(model.Model)
 	}
+	assert.Contains(t, m.View().Content, "No matching inputs (Esc to cancel search)")
 	tm, _ = m.Update(key("enter"))
 	m = tm.(model.Model)
-	assert.Contains(t, m.View().Content, "No matching inputs")
+	assert.Contains(t, m.View().Content, "No matching inputs (Esc to clear search)")
 
 	// Pressing Enter/Space/j/k on 0 visible rows must not panic, and Esc restores rows.
 	for _, k := range []string{"j", "k", "enter", " "} {

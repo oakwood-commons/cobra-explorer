@@ -165,7 +165,7 @@ func New(root *cobra.Command, opts Options) Model {
 		treeRoot:          treeRoot,
 		treeM:             tree.NewModel(treeRoot, th).SetFocused(true),
 		descVP:            viewport.New(viewport.WithWidth(80), viewport.WithHeight(10)),
-		flagSearchInput:   search.NewInput("filter flags...", th),
+		flagSearchInput:   search.NewInput("search flags...", th),
 		preFlagSearchRaw:  -1,
 		clip:              clip,
 		theme:             th,
@@ -1263,7 +1263,14 @@ func (m Model) flagsBody() string {
 
 	visTotal := len(m.visibleInputs)
 	if visTotal == 0 {
-		return searchPrefix + m.theme.Dim.Render("  No matching inputs (i/r/Esc to clear filters)")
+		switch {
+		case m.flagSearching:
+			return searchPrefix + m.theme.Dim.Render("  No matching inputs (Esc to cancel search)")
+		case m.flagQuery != "":
+			return searchPrefix + m.theme.Dim.Render("  No matching inputs (Esc to clear search)")
+		default:
+			return searchPrefix + m.theme.Dim.Render("  No matching inputs (i/r/Esc to clear filters)")
+		}
 	}
 
 	vis := m.flagListRows()
@@ -1445,7 +1452,7 @@ func windowText(s string, scroll, width int) string {
 
 func (m Model) footerHints() string {
 	if m.treeM.IsSearching() || m.flagSearching {
-		return "Type to filter  │  ↑/↓: select  Enter: keep filter  Esc: cancel  │  Ctrl+C: quit"
+		return "Type to search  │  ↑/↓: navigate  Enter: apply search  Esc: cancel search  │  Ctrl+C: quit"
 	}
 	if m.zone == ZoneFlags && m.editing {
 		return "Enter/Tab: confirm  │  Esc: cancel  │  Ctrl+C: quit"
@@ -1454,16 +1461,20 @@ func (m Model) footerHints() string {
 	switch m.zone {
 	case ZoneTree:
 		if m.treeM.HasFilter() {
-			return common + "  │  ↑/↓: navigate  /: search  Esc: clear filter  │  q: quit"
+			return common + "  │  ↑/↓: navigate  /: search  Esc: clear search  │  q: quit"
 		}
 		return common + "  │  ↑/↓: navigate  ←/→: collapse/expand  /: search  │  q: quit"
 	case ZoneDesc:
 		return common + "  │  ↑/↓: scroll  │  q: quit"
 	case ZoneFlags:
-		if m.flagQuery != "" || m.hideInherited || m.requiredOnly {
+		switch {
+		case m.flagQuery != "":
+			return common + "  │  ↑/↓: navigate  Enter: edit  /: search  i: local  r: required  Esc: clear search  │  q: quit"
+		case m.hideInherited || m.requiredOnly:
 			return common + "  │  ↑/↓: navigate  Enter: edit  /: search  i: local  r: required  Esc: clear filters  │  q: quit"
+		default:
+			return common + "  │  ↑/↓: navigate  Enter: edit  /: search  i: local  r: required  │  q: quit"
 		}
-		return common + "  │  ↑/↓: navigate  Enter: edit  /: search  i: local  r: required  │  q: quit"
 	case ZoneCommand:
 		return common + "  │  c: copy  Enter: paste  ←/→: scroll  │  q: quit"
 	}
