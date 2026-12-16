@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Fuzzy search and quick filters: press `/` in the Commands panel to live-filter
+  commands by name, path, aliases, or short description (auto-expanding matching
+  branches; `Enter` keeps the filter active until `Esc` clears it), and press
+  `/`, `i` (hide/show inherited global flags, sticky across commands), or `r`
+  (required-only inputs, resets on command switch) in the Flags/Arguments panel.
 - Lazy, non-blocking completion suggestions: Cobra `RegisterFlagCompletionFunc`
   callbacks are captured without running at startup and loaded asynchronously
   when editing a flag as inline autocomplete suggestions (`→` to accept, `↑`/`↓`

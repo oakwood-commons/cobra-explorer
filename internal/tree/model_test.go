@@ -175,3 +175,161 @@ func TestModel_ScrollWithSmallViewport(t *testing.T) {
 	assert.Equal(t, "b", m.Cursor().Name)
 	assert.Greater(t, m.ScrollOffset(), 0)
 }
+
+func searchTreeRoot() *tree.CommandNode {
+	root := &cobra.Command{Use: "mycli", Short: "Root CLI"}
+	run := &cobra.Command{Use: "run", Short: "Run workloads"}
+	srv := &cobra.Command{
+		Use:     "server",
+		Aliases: []string{"srv", "http"},
+		Short:   "Start HTTP API daemon",
+		RunE:    func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	wrk := &cobra.Command{
+		Use:   "worker",
+		Short: "Process background jobs",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	run.AddCommand(srv, wrk)
+	cfg := &cobra.Command{Use: "config", Short: "Manage settings"}
+	show := &cobra.Command{
+		Use:   "show",
+		Short: "Print active settings",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	cfg.AddCommand(show)
+	root.AddCommand(run, cfg)
+	return tree.BuildTree(root, tree.BuildOptions{})
+}
+
+func typeTreeSearch(m tree.Model, s string) tree.Model {
+	for _, r := range s {
+		m, _ = m.Update(keyMsg(string(r)))
+	}
+	return m
+}
+
+func TestModel_FuzzySearchAndKeepFilterOnEnter(t *testing.T) {
+	m := tree.NewModel(searchTreeRoot(), theme.Default()).SetSize(40, 10)
+	// Initially only root, run, config are visible (children collapsed).
+	require.Equal(t, 3, m.TotalCount())
+
+	// Press '/' to enter search mode and type "srv" (matches server via alias & fuzzy name).
+	m, _ = m.Update(keyMsg("/"))
+	assert.True(t, m.IsSearching())
+	assert.Equal(t, 9, m.ListHeight(), "search bar reserves 1 row")
+
+	m = typeTreeSearch(m, "srv")
+	assert.Equal(t, "srv", m.Query())
+	assert.True(t, m.HasFilter())
+	require.NotNil(t, m.Cursor())
+	assert.Equal(t, "server", m.Cursor().Name, "auto-expanded match should be focused")
+	// Ancestors (mycli -> run -> server) visible, non-matching branches hidden.
+	assert.Equal(t, 3, m.TotalCount())
+
+	// Enter commits search mode while keeping filter active and emits CommandSelectedMsg.
+	var cmd tea.Cmd
+	m, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	assert.False(t, m.IsSearching())
+	assert.True(t, m.HasFilter(), "Enter must keep tree filter active until Esc")
+	assert.Equal(t, "srv", m.Query())
+	require.NotNil(t, cmd)
+	sel, ok := cmd().(tree.CommandSelectedMsg)
+	require.True(t, ok)
+	assert.Equal(t, "server", sel.Node.Name)
+
+	// Pressing Esc in tree clears the active filter while keeping cursor on "server".
+	m, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	assert.False(t, m.HasFilter())
+	require.NotNil(t, m.Cursor())
+	assert.Equal(t, "server", m.Cursor().Name)
+	assert.Greater(t, m.TotalCount(), 3)
+}
+
+func TestModel_SearchMatchesShortAndPath(t *testing.T) {
+	m := tree.NewModel(searchTreeRoot(), theme.Default()).SetSize(40, 10)
+	m, _ = m.Update(keyMsg("/"))
+	m = typeTreeSearch(m, "background")
+	require.NotNil(t, m.Cursor())
+	assert.Equal(t, "worker", m.Cursor().Name, "should match Short description")
+
+	// Paste works while searching.
+	m, _ = m.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	m, _ = m.Update(tea.PasteMsg{Content: "cfg show"})
+	require.NotNil(t, m.Cursor())
+	assert.Equal(t, "show", m.Cursor().Name, "should match subcommand path")
+}
+
+func TestModel_SearchEscCancelsAndRestoresPreSearchState(t *testing.T) {
+	m := tree.NewModel(searchTreeRoot(), theme.Default()).SetSize(40, 10)
+	// Cobra sorts children alphabetically (config, run): 1 step reaches "config".
+	m, _ = m.Update(keyMsg("j"))
+	require.Equal(t, "config", m.Cursor().Name)
+	origCount := m.TotalCount()
+
+	m, _ = m.Update(keyMsg("/"))
+	m = typeTreeSearch(m, "worker")
+	require.Equal(t, "worker", m.Cursor().Name)
+
+	// Esc while searching cancels and restores pre-search cursor & expanded state.
+	m, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	assert.False(t, m.IsSearching())
+	assert.False(t, m.HasFilter())
+	assert.Equal(t, "config", m.Cursor().Name)
+	assert.Equal(t, origCount, m.TotalCount())
+}
+
+func TestModel_SearchZeroMatchesSafe(t *testing.T) {
+	m := tree.NewModel(searchTreeRoot(), theme.Default()).SetSize(40, 10)
+	m, _ = m.Update(keyMsg("/"))
+	m = typeTreeSearch(m, "zzzznotfound")
+
+	assert.Equal(t, 0, m.TotalCount())
+	assert.Nil(t, m.Cursor())
+	assert.Contains(t, m.View(), "No matching commands")
+
+	// Navigation and Enter with zero matches must not panic.
+	m, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	assert.Nil(t, cmd)
+	m, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	assert.Nil(t, cmd)
+	m, cmd = m.Update(keyMsg("j"))
+	assert.Nil(t, cmd)
+	m, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	assert.NotNil(t, m.Cursor())
+}
+
+func TestModel_SearchBackspaceToEmptyKeepsDeepCursorVisible(t *testing.T) {
+	m := tree.NewModel(searchTreeRoot(), theme.Default()).SetSize(40, 10)
+	// "run" starts collapsed, so "server" is initially hidden.
+	m, _ = m.Update(keyMsg("/"))
+	m = typeTreeSearch(m, "srv")
+	require.NotNil(t, m.Cursor())
+	require.Equal(t, "server", m.Cursor().Name)
+
+	// Backspace all 3 characters back to empty query while still searching.
+	for range 3 {
+		m, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+	}
+	assert.Equal(t, "", m.Query())
+	require.NotNil(t, m.Cursor())
+	assert.Equal(t, "server", m.Cursor().Name)
+	// Cursor's ancestors must remain expanded so cursor is actually in View().
+	assert.Contains(t, m.View(), "server")
+}
+
+func TestModel_SearchProseRequiresSubstringAndSingleTokenDoesNotMatchDescendants(t *testing.T) {
+	m := tree.NewModel(searchTreeRoot(), theme.Default()).SetSize(40, 10)
+	// Scattered letters "pbg" exist in "Process background jobs" but must not match Short prose.
+	m, _ = m.Update(keyMsg("/"))
+	m = typeTreeSearch(m, "pbg")
+	assert.Equal(t, 0, m.TotalCount(), "scattered subsequence must not match Short prose")
+
+	// Single-token "run" matches "run" directly without treating its children as direct matches.
+	m, _ = m.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	m = typeTreeSearch(m, "run")
+	require.NotNil(t, m.Cursor())
+	assert.Equal(t, "run", m.Cursor().Name)
+	// Only root -> run should appear (not unrelated children server/worker).
+	assert.Equal(t, 2, m.TotalCount())
+}

@@ -1378,3 +1378,278 @@ func TestCommandZone_CopyStatusAndOSC52(t *testing.T) {
 		}
 	})
 }
+
+func TestModel_TreeSearchCapturesShortcutsAndKeepsFilter(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	run := &cobra.Command{Use: "run", Short: "Run tasks"}
+	queryCmd := &cobra.Command{
+		Use:   "query",
+		Short: "Run a database query",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	queryCmd.Flags().String("sql", "", "SQL statement")
+	run.AddCommand(queryCmd)
+	root.AddCommand(run)
+
+	m := ready(root, model.Options{})
+	// Press '/' in ZoneTree to open search; typing 'q' must type into search, NOT quit.
+	tm, cmd := m.Update(key("/"))
+	m = tm.(model.Model)
+	assert.Nil(t, cmd)
+
+	tm, cmd = m.Update(key("q"))
+	m = tm.(model.Model)
+	assert.NotNil(t, cmd, "typing query emits CommandHighlightedMsg, not Quit")
+	if cmd != nil {
+		msg := cmd()
+		assert.NotEqual(t, tea.QuitMsg{}, msg, "q must not quit while tree search is active")
+		tm, _ = m.Update(msg)
+		m = tm.(model.Model)
+	}
+	assert.Contains(t, m.View().Content, "Commands [/q]")
+
+	// Enter selects "query" (moves to ZoneFlags) while keeping tree filter badge visible.
+	tm, cmd = m.Update(key("enter"))
+	m = tm.(model.Model)
+	require.NotNil(t, cmd)
+	tm, _ = m.Update(cmd())
+	m = tm.(model.Model)
+	view := m.View().Content
+	assert.Contains(t, view, "Commands [/q]")
+	assert.Contains(t, view, "--sql")
+
+	// Ctrl+C still quits even while tree search is open; returning to filtered
+	// tree shows "Esc: clear search" in the footer.
+	tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "Esc: clear search")
+	tm, _ = m.Update(key("/"))
+	m = tm.(model.Model)
+	_, quitCmd := m.Update(key("ctrl+c"))
+	require.NotNil(t, quitCmd)
+	assert.IsType(t, tea.QuitMsg{}, quitCmd())
+}
+
+func TestModel_FlagsSearchAndFilterToggles(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	root.PersistentFlags().String("config", "", "global config file")
+	root.PersistentFlags().Bool("verbose", false, "global verbose")
+
+	deploy := &cobra.Command{
+		Use:   "deploy",
+		Short: "Deploy service",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	deploy.Flags().StringP("name", "n", "", "service name")
+	require.NoError(t, deploy.MarkFlagRequired("name"))
+	deploy.Flags().IntP("port", "p", 8080, "HTTP listen port")
+
+	other := &cobra.Command{
+		Use:   "other",
+		Short: "Other command",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	other.Flags().String("target", "", "other target")
+	root.AddCommand(deploy, other)
+
+	m := ready(root, model.Options{})
+	// Navigate to deploy via tree so selectNode runs on real tree nodes.
+	for _, k := range []string{"j", "enter"} {
+		tm, cmd := m.Update(key(k))
+		m = tm.(model.Model)
+		if cmd != nil {
+			tm, _ = m.Update(cmd())
+			m = tm.(model.Model)
+		}
+	}
+	require.Contains(t, m.View().Content, "--config")
+	require.Contains(t, m.View().Content, "--port")
+
+	// Toggle 'i' (hide inherited global flags): config & verbose disappear, badge "[local]" shown.
+	tm, _ := m.Update(key("i"))
+	m = tm.(model.Model)
+	view := m.View().Content
+	assert.Contains(t, view, "[local]")
+	assert.NotContains(t, view, "--config")
+	assert.Contains(t, view, "--port")
+
+	// Toggle 'r' (required-only): only --name stays visible.
+	tm, _ = m.Update(key("r"))
+	m = tm.(model.Model)
+	view = m.View().Content
+	assert.Contains(t, view, "[required]")
+	assert.Contains(t, view, "--name")
+	assert.NotContains(t, view, "--port")
+
+	// Toggle 'r' off again so all local flags return.
+	tm, _ = m.Update(key("r"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "--port")
+
+	// Open '/' flag search, type "port" (typing 'q' would not quit), press Enter to apply search.
+	tm, _ = m.Update(key("/"))
+	m = tm.(model.Model)
+	for _, r := range "port" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	typingView := m.View().Content
+	assert.Contains(t, typingView, "Type to search")
+	assert.Contains(t, typingView, "Enter: apply search")
+	assert.Contains(t, typingView, "Esc: cancel search")
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	view = m.View().Content
+	assert.Contains(t, view, "[/port]")
+	assert.Contains(t, view, "Esc: clear search", "tiered Esc hint should name search while search query is active")
+	assert.Contains(t, view, "--port")
+	assert.NotContains(t, view, "--name")
+
+	// Editing the filtered flag updates the underlying --port flag accurately!
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "9090" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "-p 9090")
+
+	// Esc clears flag search while keeping the entered -p 9090 value; with sticky
+	// [local] still active, the tiered footer hint switches to "Esc: clear filters".
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+	assert.NotContains(t, m.View().Content, "[/port]")
+	assert.Contains(t, m.View().Content, "Esc: clear filters")
+	assert.Contains(t, m.View().Content, "-p 9090")
+
+	// Switch to another command ("other"): hideInherited ('i') persists across commands,
+	// while requiredOnly ('r') and flagQuery ('/') reset cleanly.
+	tm, _ = m.Update(key("r")) // turn requiredOnly on before switching
+	m = tm.(model.Model)
+	tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift}) // back to Tree
+	m = tm.(model.Model)
+	tm, cmd := m.Update(key("j")) // highlight "other"
+	m = tm.(model.Model)
+	if cmd != nil {
+		tm, _ = m.Update(cmd())
+		m = tm.(model.Model)
+	}
+	view = m.View().Content
+	assert.Contains(t, view, "[local]", "hideInherited should persist across command switches")
+	assert.NotContains(t, view, "[required]", "requiredOnly must reset on command switch")
+	assert.Contains(t, view, "--target")
+	assert.NotContains(t, view, "--config")
+}
+
+func TestModel_FlagSearchZeroMatchesKeepsZoneFocusable(t *testing.T) {
+	m := ready(fixtureRoot(), model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "deploy")})
+	m = tm.(model.Model)
+
+	// Search for a non-existent flag: panel shows empty-filter hint and doesn't panic.
+	tm, _ = m.Update(key("/"))
+	m = tm.(model.Model)
+	for _, r := range "zzz" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	assert.Contains(t, m.View().Content, "No matching inputs (Esc to cancel search)")
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "No matching inputs (Esc to clear search)")
+
+	// Pressing Enter/Space/j/k on 0 visible rows must not panic, and Esc restores rows.
+	for _, k := range []string{"j", "k", "enter", " "} {
+		tm, _ = m.Update(key(k))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "--name")
+
+	// Toggling 'r' and 'i' (yielding 0 matches on a command with no required flags)
+	// must also be cleared by pressing Esc.
+	root := &cobra.Command{Use: "mycli"}
+	root.PersistentFlags().Bool("verbose", false, "global verbose")
+	cmd := &cobra.Command{
+		Use:  "version",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	root.AddCommand(cmd)
+
+	m2 := ready(root, model.Options{})
+	tm, _ = m2.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "version")})
+	m2 = tm.(model.Model)
+	tm, _ = m2.Update(key("i")) // hide inherited -> 0 visible rows
+	m2 = tm.(model.Model)
+	tm, _ = m2.Update(key("r")) // required-only -> still 0 visible rows
+	m2 = tm.(model.Model)
+	require.Contains(t, m2.View().Content, "No matching inputs")
+	assert.Contains(t, m2.View().Content, "Esc: clear filters")
+
+	tm, _ = m2.Update(key("esc"))
+	m2 = tm.(model.Model)
+	view := m2.View().Content
+	assert.Contains(t, view, "--verbose", "Esc must clear i/r filters and restore flags")
+	assert.NotContains(t, view, "[local]")
+	assert.NotContains(t, view, "[required]")
+}
+
+func TestModel_FlagSearchEscCancelsAndPositionalArgsFilter(t *testing.T) {
+	root := &cobra.Command{Use: "demo"}
+	cpCmd := &cobra.Command{
+		Use:   "cp <source> [dest]",
+		Short: "Copy files",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	cpCmd.Flags().Bool("force", false, "overwrite existing destination files")
+	root.AddCommand(cpCmd)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "cp")})
+	m = tm.(model.Model)
+
+	// Toggle 'r' (required-only): required <source> stays visible, optional [dest] & --force hide.
+	tm, _ = m.Update(key("r"))
+	m = tm.(model.Model)
+	view := m.View().Content
+	assert.Contains(t, view, "<source>")
+	assert.NotContains(t, view, "[dest]")
+	assert.NotContains(t, view, "--force")
+
+	// Toggle 'r' off again, move cursor to [dest], open '/', type "force", then Esc to cancel.
+	tm, _ = m.Update(key("r"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("j")) // move to [dest]
+	m = tm.(model.Model)
+	require.Contains(t, m.View().Content, "arg: dest")
+
+	tm, _ = m.Update(key("/"))
+	m = tm.(model.Model)
+	for _, r := range "force" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	require.Contains(t, m.View().Content, "--force")
+
+	// Esc during active flag search cancels and restores pre-search cursor ([dest]) & empty query.
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+	view = m.View().Content
+	assert.Contains(t, view, "arg: dest")
+	assert.NotContains(t, view, "[/force]")
+
+	// Positional arg matching via '/' finds <source> and rejects scattered usage prose "oxd".
+	tm, _ = m.Update(key("/"))
+	m = tm.(model.Model)
+	for _, r := range "src" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "<source>")
+	assert.NotContains(t, m.View().Content, "--force")
+}
