@@ -5,14 +5,17 @@ import (
 	"strconv"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
 )
 
 // Stepper handles count/int flags with increment/decrement.
 type Stepper struct {
-	flag  tree.FlagInfo
-	value int
+	flag    tree.FlagInfo
+	style   rowStyle
+	value   int
+	focused bool
 }
 
 // NewStepper creates a stepper flag input.
@@ -25,7 +28,7 @@ func NewStepper(f tree.FlagInfo) FlagInput {
 }
 
 func (s *Stepper) Flag() tree.FlagInfo { return s.flag }
-func (s *Stepper) IsFocused() bool     { return false }
+func (s *Stepper) IsFocused() bool     { return s.focused }
 
 func (s *Stepper) Value() string {
 	if s.value == 0 {
@@ -40,8 +43,15 @@ func (s *Stepper) SetValue(v string) FlagInput {
 	return s
 }
 
-func (s *Stepper) Focus() FlagInput { return s }
-func (s *Stepper) Blur() FlagInput  { return s }
+func (s *Stepper) Focus() FlagInput {
+	s.focused = true
+	return s
+}
+
+func (s *Stepper) Blur() FlagInput {
+	s.focused = false
+	return s
+}
 
 func (s *Stepper) HandleKey(msg tea.KeyPressMsg) FlagInput {
 	switch msg.String() {
@@ -57,29 +67,25 @@ func (s *Stepper) HandleKey(msg tea.KeyPressMsg) FlagInput {
 
 func (s *Stepper) Validate() error { return nil }
 
-func (s *Stepper) Render(isCursor, _ bool, maxWidth int) string {
+func (s *Stepper) applyRowStyle(rs rowStyle) { s.style = rs }
+
+func (s *Stepper) labelWidthNeeded() int { return lipgloss.Width(s.flag.Name) }
+
+func (s *Stepper) Render(isCursor, isEditing bool, maxWidth int) string {
 	f := s.flag
 
-	var label string
-	if f.Shorthand != "" {
-		label = fmt.Sprintf("-%s, --%-16s", f.Shorthand, f.Name)
+	label := s.style.formatFlag(f)
+
+	var valueDisplay string
+	if isEditing {
+		valueDisplay = fmt.Sprintf("[> %d +/- <]", s.value)
+		if s.style.themed {
+			valueDisplay = s.style.theme.Subheading.Render(valueDisplay)
+		}
 	} else {
-		label = fmt.Sprintf("    --%-16s", f.Name)
+		valueDisplay = fmt.Sprintf("[%d +/-]", s.value)
 	}
 
-	valueDisplay := fmt.Sprintf("[%d +/-]", s.value)
-
-	line := label + " " + valueDisplay
-
-	if isCursor {
-		line = "> " + line
-	} else {
-		line = "  " + line
-	}
-
-	if maxWidth > 0 && len(line) > maxWidth {
-		line = line[:maxWidth-3] + "..."
-	}
-
-	return line
+	defVal, _ := strconv.Atoi(f.DefValue)
+	return s.style.renderRow(isCursor, isEditing, f.Required, s.value != defVal, label, valueDisplay, maxWidth)
 }

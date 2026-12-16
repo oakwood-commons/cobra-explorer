@@ -11,10 +11,10 @@ An interactive TUI for any [Cobra](https://github.com/spf13/cobra)-based CLI app
 
 ## Features
 
-- **Command tree navigation** — Browse all commands and subcommands in an interactive tree
-- **Flag discovery** — See all flags with types, defaults, and descriptions
-- **Command builder** — Assemble commands visually with type-aware flag inputs (using each flag's shorthand form when available)
-- **Clipboard copy** — Copy the assembled command string to your clipboard
+- **Command tree navigation** — Browse all commands and subcommands (including deprecated commands with strikethrough and notices) in an interactive tree
+- **Flag discovery** — See all flags with types, defaults (dimmed until overridden), required (`*`) and inherited badges, flag-group rules, and descriptions
+- **Command builder** — Assemble commands visually with type-aware, validated flag inputs (using each flag's shorthand form when available), positional argument inputs (`cmd.Use` placeholders, `ValidArgs`, and `cmd.Args` validation), live flag-group validation, and per-command session draft retention across tree navigation
+- **Clipboard copy** — Copy the assembled command string to your clipboard (native OS clipboard plus OSC 52 fallback for SSH/tmux/headless terminals, with honest copy status feedback)
 - **Zero-config integration** — Add to any Cobra CLI with a single line of code
 
 ## Installation
@@ -23,7 +23,7 @@ An interactive TUI for any [Cobra](https://github.com/spf13/cobra)-based CLI app
 go get github.com/oakwood-commons/cobra-explorer
 ```
 
-Requires Go 1.25 or later.
+Requires Go 1.26 or later.
 
 ## Quick Start
 
@@ -61,6 +61,38 @@ func main() {
         os.Exit(1)
     }
 }
+```
+
+### Shell Integration (Paste to Prompt)
+
+The TUI renders to `stderr` so `stdout` carries only the built command string when you press `Enter` in the command bar. Wrap the subcommand in a shell function to inject the built command directly onto your prompt:
+
+```bash
+# zsh (~/.zshrc)
+explore() {
+    local cmd
+    cmd=$("$@" explore) && [[ -n "$cmd" ]] && print -z "$cmd"
+}
+# Usage: explore mycli
+```
+
+```bash
+# bash (~/.bashrc) - bind Ctrl+G to launch explorer for mycli
+_mycli_explore() {
+    local cmd
+    cmd=$(mycli explore) || return
+    [[ -n "$cmd" ]] && READLINE_LINE="$cmd" && READLINE_POINT=${#READLINE_LINE}
+}
+bind -x '"\C-g": _mycli_explore'
+```
+
+```fish
+# fish (~/.config/fish/config.fish)
+function explore
+    set -l cmd ($argv explore)
+    and test -n "$cmd"
+    and commandline -r -- "$cmd"
+end
 ```
 
 ## Try the Demo
@@ -113,7 +145,7 @@ explore.NewCommand(rootCmd,
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `WithBinaryName(name)` | Override the binary name shown in the TUI | Root command name |
+| `WithBinaryName(name)` | Override the binary name shown in the TUI and emitted in built commands | Root command name |
 | `WithThemeName(name)` | Select a theme preset by name (unknown names fall back to the default) | `"dark"` |
 | `WithLightTheme()` | Use the built-in light theme (shorthand for `WithThemeName("light")`) | — |
 | `WithShowHidden(bool)` | Show hidden commands in the tree | `false` |
@@ -170,7 +202,7 @@ and `LightPalette` for reference.
 
 ## Key Bindings
 
-The UI has four focus zones (tree, description, flags, command bar). Press `Tab` /
+The UI has four focus zones (tree, description, flags, command bar) and adapts to narrow terminals down to `30x11` (smaller terminals show a resize notice instead of overflowing borders). Press `Tab` /
 `Shift+Tab` to move between the zones that are available for the selected command;
 only the focused zone responds to arrow keys and `Enter`.
 
@@ -185,11 +217,17 @@ only the focused zone responds to arrow keys and `Enter`.
 | `Enter` | Tree | Select a runnable command (or expand a group) |
 | `Home` / `End` | Tree | Jump to first / last command |
 | `↑`/`k`, `↓`/`j` | Description | Scroll the description text |
-| `↑`/`k`, `↓`/`j` | Flags | Move between flags |
+| `↑`/`k`, `↓`/`j` | Flags / Args | Move between positional arguments and flags |
+| `PgUp`/`Ctrl+U`, `PgDn`/`Ctrl+D` | Flags / Args | Scroll long flag or argument details |
 | `Space` | Flag (bool) | Toggle the flag |
-| `Enter` | Flag | Toggle a bool, or start editing a value flag |
-| `Enter` / `Tab` | Flag (editing) | Commit the value |
-| `Esc` | Flag (editing) | Cancel and restore the previous value |
+| `+` / `-` | Flag (count) | Increment / decrement a count flag directly |
+| `Enter` | Flags / Args | Toggle a bool, or start editing an argument or value flag |
+| `Alt+←`/`Alt+→`, `Ctrl+W`, `Ctrl+U` | Flag / Arg (editing) | Word navigation, delete previous word, clear before cursor (bracketed paste also supported) |
+| `→` (at end) / `↑`/`↓` | Flag (editing) | Accept / cycle async completion suggestions |
+| `Alt+Enter` / `Ctrl+N` | Flag (`stringArray`, editing) | Commit current item and add another (commas stay literal) |
+| `Backspace` / `Delete` | Flag (choice, editing) | Clear the selected enum value |
+| `Enter` / `Tab` | Flag / Arg (editing) | Validate and commit the value (invalid typed values stay in edit mode with an inline error) |
+| `Esc` | Flag / Arg (editing) | Cancel and restore the previous value |
 | `Enter` | Command Bar | Paste the command to the shell |
 | `c` | Command Bar | Copy the command string to the clipboard |
 | `←`/`h`, `→`/`l` | Command Bar | Scroll a long command horizontally |

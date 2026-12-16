@@ -1,5 +1,7 @@
 package explore
 
+import "github.com/spf13/cobra"
+
 // Option configures the explorer behavior.
 type Option func(*config)
 
@@ -7,14 +9,15 @@ type config struct {
 	binaryName string
 	themeName  string
 	showHidden bool
+	excludeCmd *cobra.Command
 }
 
 func defaultConfig() config {
 	return config{}
 }
 
-// WithBinaryName overrides the binary name displayed in the TUI.
-// By default, the root command's Name() is used.
+// WithBinaryName overrides the binary name displayed in the TUI and emitted in
+// assembled commands. By default, the root command's Name() is used.
 func WithBinaryName(name string) Option {
 	return func(c *config) {
 		c.binaryName = name

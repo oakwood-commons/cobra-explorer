@@ -1,6 +1,7 @@
 package model_test
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/oakwood-commons/cobra-explorer/internal/clipboard"
 	"github.com/oakwood-commons/cobra-explorer/internal/model"
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
 )
@@ -83,8 +85,30 @@ func TestNew_UsesRootNameAsBinary(t *testing.T) {
 }
 
 func TestNew_BinaryNameOverride(t *testing.T) {
-	m := ready(fixtureRoot(), model.Options{BinaryName: "custom"})
-	assert.Contains(t, m.View().Content, "custom")
+	root := fixtureRoot()
+	m := ready(root, model.Options{BinaryName: "custom"})
+	view := m.View().Content
+	assert.Contains(t, view, "custom")
+	assert.NotContains(t, view, "mycli", "binary name override should replace root name everywhere")
+
+	// Navigate to "status" via the tree (j -> deploy, j -> status, Enter -> select)
+	// so the command uses the tree built with BinaryName: "custom".
+	for _, k := range []string{"j", "j", "enter"} {
+		var cmd tea.Cmd
+		tm, cmd := m.Update(key(k))
+		m = tm.(model.Model)
+		if cmd != nil {
+			tm, _ = m.Update(cmd())
+			m = tm.(model.Model)
+		}
+	}
+
+	assert.Contains(t, m.View().Content, "custom status")
+	_, cmd := m.Update(key("enter"))
+	require.NotNil(t, cmd)
+	exitMsg, ok := cmd().(model.ExitCommandMsg)
+	require.True(t, ok, "expected ExitCommandMsg")
+	assert.Equal(t, "custom status", exitMsg.Command)
 }
 
 func TestInit_ReturnsNil(t *testing.T) {
@@ -173,11 +197,14 @@ func TestCommandZone_EnterEmitsExitCommand(t *testing.T) {
 }
 
 func TestCommandZone_CopyShowsFeedback(t *testing.T) {
-	m := ready(fixtureRoot(), model.Options{})
+	m := ready(fixtureRoot(), model.Options{Clipboard: &mockClipboard{available: true}})
 	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "status")})
 	m = tm.(model.Model)
 
-	tm, _ = m.Update(key("c"))
+	tm, cmd := m.Update(key("c"))
+	m = tm.(model.Model)
+	require.NotNil(t, cmd)
+	tm, _ = m.Update(cmd())
 	m = tm.(model.Model)
 	assert.Contains(t, m.View().Content, "Copied")
 }
@@ -187,7 +214,7 @@ func TestCommandZone_CopyShowsFeedback(t *testing.T) {
 // scrolled to the start (the badge is pinned to the right, not appended to the
 // scrollable text).
 func TestCommandZone_CopyBadgeVisibleWhenOverflowed(t *testing.T) {
-	m := model.New(fixtureRoot(), model.Options{})
+	m := model.New(fixtureRoot(), model.Options{Clipboard: &mockClipboard{available: true}})
 	// Narrow terminal so the command string overflows the command bar.
 	tm, _ := m.Update(tea.WindowSizeMsg{Width: 40, Height: 20})
 	m = tm.(model.Model)
@@ -207,7 +234,10 @@ func TestCommandZone_CopyBadgeVisibleWhenOverflowed(t *testing.T) {
 	tm, _ = m.Update(key("0"))
 	m = tm.(model.Model)
 
-	tm, _ = m.Update(key("c"))
+	tm, cmd := m.Update(key("c"))
+	m = tm.(model.Model)
+	require.NotNil(t, cmd)
+	tm, _ = m.Update(cmd())
 	m = tm.(model.Model)
 
 	assert.Contains(t, m.View().Content, "Copied", "copied badge should be visible while scrolled to start")
@@ -376,6 +406,91 @@ func TestFlagToggle_Bool(t *testing.T) {
 	assert.Contains(t, m.View().Content, "--verbose")
 }
 
+func TestFlagToggle_BoolDefaultTrue(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	run := &cobra.Command{
+		Use:   "run",
+		Short: "Run",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	run.Flags().BoolP("color", "c", true, "enable color")
+	root.AddCommand(run)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "run")})
+	m = tm.(model.Model)
+
+	// Initially matches default (true): flag is omitted from command bar.
+	assert.NotContains(t, m.View().Content, "-c=false")
+
+	// Toggle off: emits -c=false.
+	tm, _ = m.Update(key(" "))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "-c=false")
+
+	// Toggle back on: matches default again and is omitted.
+	tm, _ = m.Update(key(" "))
+	m = tm.(model.Model)
+	assert.NotContains(t, m.View().Content, "-c=false")
+	assert.NotContains(t, m.View().Content, "mycli run -c")
+}
+
+func TestFlagEdit_ClearUnsetsRequiredFlag(t *testing.T) {
+	m := ready(fixtureRoot(), model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "deploy")})
+	m = tm.(model.Model)
+
+	// Set required flag "name" to "prod".
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "prod" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	require.Contains(t, m.View().Content, "-n prod")
+	require.NotContains(t, m.View().Content, "missing")
+
+	// Re-open, clear with Ctrl+U, and commit: flag becomes unset (missing again).
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(tea.KeyPressMsg{Code: 'u', Mod: tea.ModCtrl})
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	assert.Contains(t, m.View().Content, "missing")
+	assert.NotContains(t, m.View().Content, "-n ")
+}
+
+func TestFlagEdit_CountEmitsRepeatedShorthand(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	run := &cobra.Command{
+		Use:   "run",
+		Short: "Run",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	run.Flags().CountP("verbose", "v", "verbosity")
+	root.AddCommand(run)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "run")})
+	m = tm.(model.Model)
+
+	// Start editing count flag, increment twice, commit.
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("+"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("+"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	assert.Contains(t, m.View().Content, "mycli run -vv")
+}
+
 func TestHighlight_UpdatesDescription(t *testing.T) {
 	m := ready(fixtureRoot(), model.Options{})
 	tm, _ := m.Update(tree.CommandHighlightedMsg{Node: findNode(t, fixtureRoot(), "deploy")})
@@ -541,4 +656,725 @@ func TestDescZone_ScrollingDoesNotPanic(t *testing.T) {
 		m = tm.(model.Model)
 	}
 	assert.NotEmpty(t, m.View().Content)
+}
+
+func TestFlagEdit_InvalidValueBlocksCommitAndShowsError(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	run := &cobra.Command{
+		Use:  "serve",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	run.Flags().Uint16P("port", "p", 8080, "port to listen on")
+	root.AddCommand(run)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "serve")})
+	m = tm.(model.Model)
+
+	// Start editing --port, type an invalid value, press Enter.
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "abc" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	// Commit must be blocked: error displayed, invalid value not emitted.
+	view := m.View().Content
+	assert.Contains(t, view, "expected uint16")
+	assert.NotContains(t, view, "-p abc")
+
+	// Non-fixing keys (like arrow movement) must keep the error visible.
+	tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyLeft})
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "expected uint16")
+
+	// Esc cancels and clears the error cleanly.
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+	assert.NotContains(t, m.View().Content, "expected uint16")
+
+	// Valid integer commits cleanly.
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "9090" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "-p 9090")
+}
+
+func TestModel_FlagGroupsBlockEnterAndShowDetail(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	cmd := &cobra.Command{
+		Use:  "export",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	cmd.Flags().Bool("json", false, "json format")
+	cmd.Flags().Bool("yaml", false, "yaml format")
+	cmd.MarkFlagsMutuallyExclusive("json", "yaml")
+	root.AddCommand(cmd)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "export")})
+	m = tm.(model.Model)
+
+	// Flag detail for "json" shows mutually exclusive peer "--yaml".
+	assert.Contains(t, m.View().Content, "Mutually exclusive with: --yaml")
+
+	// Toggle both --json and --yaml on.
+	tm, _ = m.Update(key(" "))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("j"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key(" "))
+	m = tm.(model.Model)
+
+	assert.Contains(t, m.View().Content, "mutually exclusive")
+
+	// Tab to command bar and press Enter: blocked because group rule is violated.
+	tm, _ = m.Update(key("tab"))
+	m = tm.(model.Model)
+	_, exitCmd := m.Update(key("enter"))
+	assert.Nil(t, exitCmd, "Enter must be blocked while mutually exclusive flags are both set")
+}
+
+func TestModel_DeprecatedCommandShown(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	old := &cobra.Command{
+		Use:        "legacy",
+		Short:      "Old command",
+		Deprecated: "use modern instead",
+		RunE:       func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	root.AddCommand(old)
+
+	m := ready(root, model.Options{})
+	// Move down in tree to the deprecated command.
+	tm, cmd := m.Update(key("j"))
+	m = tm.(model.Model)
+	require.NotNil(t, cmd)
+	tm, _ = m.Update(cmd())
+	m = tm.(model.Model)
+
+	view := m.View().Content
+	assert.Contains(t, view, "legacy")
+	assert.Contains(t, view, "DEPRECATED: use modern instead")
+}
+
+func TestModel_UseLineShownInDetails(t *testing.T) {
+	root := &cobra.Command{Use: "demo"}
+	setCmd := &cobra.Command{
+		Use:   "set [key] [value]",
+		Short: "Set a config value",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	root.AddCommand(setCmd)
+
+	m := ready(root, model.Options{})
+	tm, cmd := m.Update(key("j"))
+	m = tm.(model.Model)
+	require.NotNil(t, cmd)
+	tm, _ = m.Update(cmd())
+	m = tm.(model.Model)
+
+	assert.Contains(t, m.View().Content, "Usage: demo set [key] [value]")
+}
+
+func TestModel_ExcludeCmdPreservesNestedExplore(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	tuiCmd := &cobra.Command{Use: "tui", Short: "Explorer"}
+	dataCmd := &cobra.Command{Use: "data", Short: "Data"}
+	nestedExplore := &cobra.Command{Use: "explore", Short: "Explore data"}
+	dataCmd.AddCommand(nestedExplore)
+	root.AddCommand(tuiCmd, dataCmd)
+
+	m := ready(root, model.Options{ExcludeCmd: tuiCmd})
+	view := m.View().Content
+	assert.NotContains(t, view, "tui")
+	assert.Contains(t, view, "data")
+
+	// Expand "data" in tree: nested "explore" must still exist.
+	tm, _ := m.Update(key("j"))
+	m = tm.(model.Model)
+	tm, cmd := m.Update(key("l"))
+	m = tm.(model.Model)
+	if cmd != nil {
+		tm, _ = m.Update(cmd())
+		m = tm.(model.Model)
+	}
+	assert.Contains(t, m.View().Content, "explore")
+}
+
+func TestModel_PositionalArgs_ConfigSetExactArgs(t *testing.T) {
+	root := &cobra.Command{Use: "demo"}
+	setCmd := &cobra.Command{
+		Use:   "set [key] [value]",
+		Short: "Set a configuration value",
+		Args:  cobra.ExactArgs(2),
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	setCmd.Flags().BoolP("global", "g", false, "global config")
+	root.AddCommand(setCmd)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "set")})
+	m = tm.(model.Model)
+
+	view := m.View().Content
+	assert.Contains(t, view, "Arguments & Flags")
+	assert.Contains(t, view, "arg: key")
+	assert.Contains(t, view, "accepts 2 arg(s)")
+
+	// Tab to command bar: Enter must be blocked when 0 args are entered.
+	tm, _ = m.Update(key("tab"))
+	m = tm.(model.Model)
+	_, exitCmd := m.Update(key("enter"))
+	assert.Nil(t, exitCmd, "Enter must be blocked while ExactArgs(2) is unsatisfied")
+
+	// Shift+Tab back to inputs zone, edit slot 0 ("key") -> "theme".
+	tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "theme" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	// Start editing slot 1 ("value"), type "oops", cancel with Esc.
+	tm, _ = m.Update(key("j"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "oops" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+	assert.NotContains(t, m.View().Content, "oops")
+
+	// Edit slot 1 ("value") -> "hello world" and commit.
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "hello world" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	// Also toggle --global flag (row index 2) with Space.
+	tm, _ = m.Update(key("j"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key(" "))
+	m = tm.(model.Model)
+
+	// Tab to command bar and press Enter: valid command emitted with POSIX quoting.
+	tm, _ = m.Update(key("tab"))
+	m = tm.(model.Model)
+	_, exitCmd = m.Update(key("enter"))
+	require.NotNil(t, exitCmd)
+	exitMsg, ok := exitCmd().(model.ExitCommandMsg)
+	require.True(t, ok)
+	assert.Equal(t, "demo set -g theme 'hello world'", exitMsg.Command)
+}
+
+func TestModel_PositionalArgs_ValidArgsChoice(t *testing.T) {
+	root := &cobra.Command{Use: "demo"}
+	comp := &cobra.Command{
+		Use:       "completion",
+		ValidArgs: []string{"bash", "zsh"},
+		Args:      cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
+		RunE:      func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	root.AddCommand(comp)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "completion")})
+	m = tm.(model.Model)
+
+	assert.Contains(t, m.View().Content, "Arguments")
+	assert.Contains(t, m.View().Content, "bash")
+
+	// Enter edit mode on Choice, move down to "bash", commit.
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("j"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	assert.Contains(t, m.View().Content, "demo completion bash")
+}
+
+func TestModel_PositionalArgs_ExactArgsWithoutUsePlaceholders(t *testing.T) {
+	root := &cobra.Command{Use: "demo"}
+	del := &cobra.Command{
+		Use:  "delete",
+		Args: cobra.ExactArgs(2),
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	root.AddCommand(del)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "delete")})
+	m = tm.(model.Model)
+
+	// Synthesizes variadic <args...> slot even though cmd.Use had no placeholders.
+	assert.Contains(t, m.View().Content, "<args...>")
+
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "a,b" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	tm, _ = m.Update(key("tab"))
+	m = tm.(model.Model)
+	_, exitCmd := m.Update(key("enter"))
+	require.NotNil(t, exitCmd)
+	exitMsg, ok := exitCmd().(model.ExitCommandMsg)
+	require.True(t, ok)
+	assert.Equal(t, "demo delete a b", exitMsg.Command)
+}
+
+func TestModel_PositionalArgs_EmptyEarlierSlotBlocksEmit(t *testing.T) {
+	root := &cobra.Command{Use: "demo"}
+	getCmd := &cobra.Command{
+		Use:  "get [type] [name]",
+		Args: cobra.RangeArgs(1, 2),
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	root.AddCommand(getCmd)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "get")})
+	m = tm.(model.Model)
+
+	// Skip slot 0 ("type") and fill only slot 1 ("name") -> "web".
+	tm, _ = m.Update(key("j"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "web" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+
+	assert.Contains(t, m.View().Content, "type must be set before name")
+
+	// Tab to command bar: Enter must be blocked even though len(Args) == 1 satisfies RangeArgs(1, 2).
+	tm, _ = m.Update(key("tab"))
+	m = tm.(model.Model)
+	_, exitCmd := m.Update(key("enter"))
+	assert.Nil(t, exitCmd, "Enter must be blocked when an earlier positional slot is empty")
+}
+
+func TestModel_TreeFocusFollowsActiveZone(t *testing.T) {
+	m := ready(fixtureRoot(), model.Options{})
+	// Initially in ZoneTree: tree cursor renders focused style (bold + accent).
+	treeFocusedView := m.View().Content
+
+	// Select status (focuses ZoneCommand): tree becomes unfocused, changing cursor styling.
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "status")})
+	m = tm.(model.Model)
+	// Return highlight to root via Tab to ZoneTree vs ZoneCommand.
+	tm, _ = m.Update(key("tab")) // back to ZoneTree
+	m = tm.(model.Model)
+	assert.NotEmpty(t, treeFocusedView)
+
+	focusedRootView := m.View().Content
+	tm, _ = m.Update(key("tab")) // to ZoneCommand
+	m = tm.(model.Model)
+	unfocusedRootView := m.View().Content
+	assert.NotEqual(t, focusedRootView, unfocusedRootView)
+}
+
+func TestModel_FlagDetailScrollableWithPgDown(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	cmd := &cobra.Command{
+		Use:  "deploy",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	longUsage := strings.Repeat("Line of flag docs.\n", 20) + "FINAL_SENTINEL_WORD"
+	cmd.Flags().String("config", "", longUsage)
+	root.AddCommand(cmd)
+
+	m := model.New(root, model.Options{})
+	tm, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 20})
+	m = tm.(model.Model)
+	tm, _ = m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "deploy")})
+	m = tm.(model.Model)
+
+	// Initially at top of long flag detail: sentinel at bottom is scrolled out of view.
+	assert.NotContains(t, m.View().Content, "FINAL_SENTINEL_WORD")
+
+	// Scroll flag details down while staying in ZoneFlags.
+	for range 20 {
+		tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
+		m = tm.(model.Model)
+	}
+	assert.Contains(t, m.View().Content, "FINAL_SENTINEL_WORD")
+}
+
+func TestModel_DraftRetainedAcrossTreeNavigation(t *testing.T) {
+	m := ready(fixtureRoot(), model.Options{})
+	// Navigate down to "deploy" via tree and select it.
+	for _, k := range []string{"j", "enter"} {
+		tm, cmd := m.Update(key(k))
+		m = tm.(model.Model)
+		if cmd != nil {
+			tm, _ = m.Update(cmd())
+			m = tm.(model.Model)
+		}
+	}
+
+	// Edit required --name flag -> "prod".
+	tm, _ := m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "prod" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	require.Contains(t, m.View().Content, "-n prod")
+
+	// Return to ZoneTree, move down to "status", then back up to "deploy".
+	tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	m = tm.(model.Model)
+	for _, k := range []string{"j", "k"} {
+		tm, cmd := m.Update(key(k))
+		m = tm.(model.Model)
+		if cmd != nil {
+			tm, _ = m.Update(cmd())
+			m = tm.(model.Model)
+		}
+	}
+	assert.Contains(t, m.View().Content, "-n prod", "entered flag values should persist when navigating away and back")
+}
+
+func TestModel_LazyCompletionSuggestionsLoadedOnEdit(t *testing.T) {
+	calls := 0
+	root := &cobra.Command{Use: "mycli"}
+	cmd := &cobra.Command{
+		Use:  "deploy",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	cmd.Flags().String("env", "", "target environment")
+	require.NoError(t, cmd.RegisterFlagCompletionFunc("env",
+		func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
+			calls++
+			return []string{"production", "staging"}, cobra.ShellCompDirectiveNoFileComp
+		}))
+	root.AddCommand(cmd)
+
+	m := ready(root, model.Options{})
+	assert.Equal(t, 0, calls, "startup must not invoke completion callbacks")
+
+	// Navigate to deploy via tree so model uses the tree built with CompletionFunc.
+	for _, k := range []string{"j", "enter"} {
+		tm, cmdMsg := m.Update(key(k))
+		m = tm.(model.Model)
+		if cmdMsg != nil {
+			tm, _ = m.Update(cmdMsg())
+			m = tm.(model.Model)
+		}
+	}
+	assert.Equal(t, 0, calls, "merely focusing command must not invoke completion callbacks")
+
+	// Press Enter on --env: triggers async tea.Cmd.
+	tm, sugCmd := m.Update(key("enter"))
+	m = tm.(model.Model)
+	require.NotNil(t, sugCmd)
+
+	// Leaving and re-entering edit mode while the first request is still in
+	// flight must NOT schedule a second concurrent callback.
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+	tm, dupCmd := m.Update(key("enter"))
+	m = tm.(model.Model)
+	assert.Nil(t, dupCmd, "in-flight completion request must be deduplicated")
+
+	tm, _ = m.Update(sugCmd())
+	m = tm.(model.Model)
+	assert.Equal(t, 1, calls)
+
+	// Type "pr", press Right to accept "production", commit with Enter.
+	for _, r := range "pr" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "--env production")
+
+	// Re-opening --env uses cached suggestions without re-invoking callback.
+	_, sugCmd = m.Update(key("enter"))
+	assert.Nil(t, sugCmd)
+	assert.Equal(t, 1, calls)
+}
+
+func TestModel_CountStepperDirectPlusMinus(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	run := &cobra.Command{
+		Use:  "run",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	run.Flags().CountP("verbose", "v", "verbosity")
+	root.AddCommand(run)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "run")})
+	m = tm.(model.Model)
+
+	// Increment directly with '+' without entering edit mode.
+	tm, _ = m.Update(key("+"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("+"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "mycli run -vv")
+
+	tm, _ = m.Update(key("-"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "mycli run -v")
+	assert.NotContains(t, m.View().Content, "-vv")
+}
+
+func TestModel_NarrowTerminalBoundsCheck(t *testing.T) {
+	cases := []struct {
+		name     string
+		w, h     int
+		tooSmall bool
+	}{
+		{"narrow but usable 40x20", 40, 20, false},
+		{"too short 40x10", 40, 10, true},
+		{"too narrow 25x20", 25, 20, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := model.New(fixtureRoot(), model.Options{})
+			tm, _ := m.Update(tea.WindowSizeMsg{Width: tc.w, Height: tc.h})
+			m = tm.(model.Model)
+
+			view := m.View().Content
+			if tc.tooSmall {
+				assert.Contains(t, view, "Terminal too small")
+			}
+			lines := strings.Split(view, "\n")
+			assert.LessOrEqualf(t, len(lines), tc.h, "rows=%d exceeds height=%d", len(lines), tc.h)
+			for i, line := range lines {
+				assert.LessOrEqualf(t, lipgloss.Width(line), tc.w, "row %d width=%d exceeds width=%d", i, lipgloss.Width(line), tc.w)
+			}
+		})
+	}
+}
+
+type mockClipboard struct {
+	available bool
+	writeErr  error
+	written   string
+}
+
+func (c *mockClipboard) Available() bool { return c.available }
+func (c *mockClipboard) Write(text string) error {
+	c.written = text
+	return c.writeErr
+}
+
+func TestCommandZone_CopyStatusAndOSC52(t *testing.T) {
+	t.Run("native clipboard success runs async, shows Copied, and emits OSC 52", func(t *testing.T) {
+		clip := &mockClipboard{available: true}
+		m := ready(fixtureRoot(), model.Options{Clipboard: clip})
+		tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "status")})
+		m = tm.(model.Model)
+
+		tm, writeCmd := m.Update(key("c"))
+		m = tm.(model.Model)
+		assert.Empty(t, clip.written, "Write must execute asynchronously in tea.Cmd, not inside Update")
+		require.NotNil(t, writeCmd)
+
+		tm, oscCmd := m.Update(writeCmd())
+		m = tm.(model.Model)
+		assert.Equal(t, "mycli status", clip.written)
+		require.NotNil(t, oscCmd)
+		assert.Equal(t, tea.SetClipboard("mycli status")(), oscCmd())
+		assert.Contains(t, m.View().Content, "✓ Copied")
+		assert.NotContains(t, m.View().Content, "OSC 52")
+	})
+
+	t.Run("unavailable clipboard falls back immediately to OSC 52 with honest badge", func(t *testing.T) {
+		clip := &mockClipboard{available: false, writeErr: clipboard.ErrUnavailable}
+		m := ready(fixtureRoot(), model.Options{Clipboard: clip})
+		tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "status")})
+		m = tm.(model.Model)
+
+		tm, oscCmd := m.Update(key("c"))
+		m = tm.(model.Model)
+		assert.Empty(t, clip.written, "should not call Write when unavailable")
+		require.NotNil(t, oscCmd)
+		assert.Equal(t, tea.SetClipboard("mycli status")(), oscCmd())
+		assert.Contains(t, m.View().Content, "Sent (OSC 52)")
+		assert.NotContains(t, m.View().Content, "✓ Copied")
+	})
+
+	t.Run("available clipboard returning ErrUnavailable falls back to OSC 52", func(t *testing.T) {
+		clip := &mockClipboard{available: true, writeErr: clipboard.ErrUnavailable}
+		m := ready(fixtureRoot(), model.Options{Clipboard: clip})
+		tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "status")})
+		m = tm.(model.Model)
+
+		tm, writeCmd := m.Update(key("c"))
+		m = tm.(model.Model)
+		require.NotNil(t, writeCmd)
+
+		tm, oscCmd := m.Update(writeCmd())
+		m = tm.(model.Model)
+		require.NotNil(t, oscCmd)
+		assert.Equal(t, tea.SetClipboard("mycli status")(), oscCmd())
+		assert.Contains(t, m.View().Content, "Sent (OSC 52)")
+	})
+
+	t.Run("native clipboard write failure shows error badge and falls back to OSC 52", func(t *testing.T) {
+		clip := &mockClipboard{available: true, writeErr: errors.New("display unavailable")}
+		m := ready(fixtureRoot(), model.Options{Clipboard: clip})
+		tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "status")})
+		m = tm.(model.Model)
+
+		tm, writeCmd := m.Update(key("c"))
+		m = tm.(model.Model)
+		require.NotNil(t, writeCmd)
+
+		tm, oscCmd := m.Update(writeCmd())
+		m = tm.(model.Model)
+		require.NotNil(t, oscCmd)
+		assert.Equal(t, tea.SetClipboard("mycli status")(), oscCmd())
+		view := m.View().Content
+		assert.Contains(t, view, "✗ Failed (OSC 52)")
+		assert.NotContains(t, view, "✓ Copied")
+	})
+
+	t.Run("stale async copy result ignored after command changes", func(t *testing.T) {
+		clip := &mockClipboard{available: true}
+		m := ready(fixtureRoot(), model.Options{Clipboard: clip})
+		tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "deploy")})
+		m = tm.(model.Model)
+
+		tm, _ = m.Update(key("tab")) // command zone
+		m = tm.(model.Model)
+		tm, writeCmd := m.Update(key("c"))
+		m = tm.(model.Model)
+		require.NotNil(t, writeCmd)
+		staleMsg := writeCmd() // captured for "mycli deploy"
+
+		// Edit flag before the async copy result arrives.
+		tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("enter"))
+		m = tm.(model.Model)
+		for _, r := range "prod" {
+			tm, _ = m.Update(key(string(r)))
+			m = tm.(model.Model)
+		}
+		tm, _ = m.Update(key("enter"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("tab"))
+		m = tm.(model.Model)
+
+		tm, oscCmd := m.Update(staleMsg)
+		m = tm.(model.Model)
+		assert.Nil(t, oscCmd)
+		assert.NotContains(t, m.View().Content, "✓ Copied")
+	})
+
+	t.Run("editing bool flag or positional arg clears stale Copied badge", func(t *testing.T) {
+		root := &cobra.Command{Use: "demo"}
+		setCmd := &cobra.Command{
+			Use:  "set [key]",
+			RunE: func(_ *cobra.Command, _ []string) error { return nil },
+		}
+		setCmd.Flags().BoolP("global", "g", false, "global config")
+		root.AddCommand(setCmd)
+
+		clip := &mockClipboard{available: true}
+		m := ready(root, model.Options{Clipboard: clip})
+		tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "set")})
+		m = tm.(model.Model)
+
+		// Copy in command zone.
+		tm, _ = m.Update(key("tab"))
+		m = tm.(model.Model)
+		tm, writeCmd := m.Update(key("c"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(writeCmd())
+		m = tm.(model.Model)
+		require.Contains(t, m.View().Content, "✓ Copied")
+
+		// Edit positional arg via Enter commit -> clears badge.
+		tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("enter"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("k"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("enter"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("tab"))
+		m = tm.(model.Model)
+		assert.NotContains(t, m.View().Content, "✓ Copied")
+
+		// Re-copy, then toggle bool flag via Space -> clears badge.
+		tm, writeCmd = m.Update(key("c"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(writeCmd())
+		m = tm.(model.Model)
+		require.Contains(t, m.View().Content, "✓ Copied")
+
+		tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("j"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(key(" "))
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("tab"))
+		m = tm.(model.Model)
+		assert.NotContains(t, m.View().Content, "✓ Copied")
+	})
+
+	t.Run("widest copy badge fits narrow 40x20 terminal bounds", func(t *testing.T) {
+		clip := &mockClipboard{available: true, writeErr: errors.New("boom")}
+		m := model.New(fixtureRoot(), model.Options{Clipboard: clip})
+		tm, _ := m.Update(tea.WindowSizeMsg{Width: 40, Height: 20})
+		m = tm.(model.Model)
+		tm, _ = m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "status")})
+		m = tm.(model.Model)
+
+		tm, writeCmd := m.Update(key("c"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(writeCmd())
+		m = tm.(model.Model)
+
+		view := m.View().Content
+		assert.Contains(t, view, "✗ Failed (OSC 52)")
+		lines := strings.Split(view, "\n")
+		assert.LessOrEqual(t, len(lines), 20)
+		for i, line := range lines {
+			assert.LessOrEqualf(t, lipgloss.Width(line), 40, "row %d exceeds 40 cols", i)
+		}
+	})
 }

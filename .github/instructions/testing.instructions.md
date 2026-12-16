@@ -25,10 +25,10 @@ func TestTreeModel_Navigation(t *testing.T) {
     m := tree.NewModel(treeRoot, theme.Default())
 
     // Act: send a key message
-    m, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+    m, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 
     // Assert: verify state
-    assert.Equal(t, "child2", m.Selected().Name)
+    assert.Equal(t, "child1", m.Cursor().Name)
 }
 ```
 
@@ -39,11 +39,11 @@ func TestFlagInput_Types(t *testing.T) {
     tests := []struct {
         name     string
         flagType string
-        input    tea.KeyMsg
+        input    tea.KeyPressMsg
         expected string
     }{
-        {"bool toggle", "bool", tea.KeyMsg{Type: tea.KeySpace}, "true"},
-        {"int input", "int", tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'5'}}, "5"},
+        {"bool toggle", "bool", tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}, "true"},
+        {"int input", "int", tea.KeyPressMsg{Code: '5', Text: "5"}, "5"},
     }
     for _, tt := range tests {
         t.Run(tt.name, func(t *testing.T) {
@@ -57,13 +57,13 @@ func TestFlagInput_Types(t *testing.T) {
 
 ```bash
 # All tests
-make test
+task test
 
 # Specific package
 go test -v ./internal/tree/...
 
 # With coverage
-make cover
+task cover
 
 # Race detection (always in CI)
 go test -race ./...

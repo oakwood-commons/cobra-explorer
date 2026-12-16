@@ -1,8 +1,6 @@
 package flaginput
 
 import (
-	"fmt"
-
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
@@ -11,6 +9,8 @@ import (
 // Choice handles flags with a fixed set of valid values.
 type Choice struct {
 	flag     tree.FlagInfo
+	arg      *tree.ArgInfo // non-nil when rendering a positional argument slot
+	style    rowStyle
 	options  []string
 	selected int // index into options; -1 = none selected
 	focused  bool
@@ -68,23 +68,32 @@ func (c *Choice) HandleKey(msg tea.KeyPressMsg) FlagInput {
 		} else if c.selected < 0 && len(c.options) > 0 {
 			c.selected = 0
 		}
+	case "backspace", "delete", "ctrl+u":
+		c.selected = -1
 	}
 	return c
 }
 
 func (c *Choice) Validate() error { return nil }
 
+func (c *Choice) applyRowStyle(rs rowStyle) { c.style = rs }
+
+func (c *Choice) labelWidthNeeded() int {
+	return argLabelWidthNeeded(c.arg, c.flag.Name)
+}
+
 func (c *Choice) Render(isCursor, isEditing bool, maxWidth int) string {
 	f := c.flag
 
 	var label string
-	if f.Shorthand != "" {
-		label = fmt.Sprintf("-%s, --%-16s", f.Shorthand, f.Name)
+	if c.arg != nil {
+		label = c.style.formatArg(*c.arg)
 	} else {
-		label = fmt.Sprintf("    --%-16s", f.Name)
+		label = c.style.formatFlag(f)
 	}
 
-	val := c.Value()
+	explicit := c.Value()
+	val := explicit
 	if val == "" && f.DefValue != "" {
 		val = f.DefValue
 	}
@@ -93,23 +102,14 @@ func (c *Choice) Render(isCursor, isEditing bool, maxWidth int) string {
 	switch {
 	case isEditing:
 		valueDisplay = "[" + val + " v]"
+		if c.style.themed {
+			valueDisplay = c.style.theme.Subheading.Render(valueDisplay)
+		}
 	case val != "":
 		valueDisplay = "[" + val + "]"
 	default:
 		valueDisplay = "[        v]"
 	}
 
-	line := label + " " + valueDisplay
-
-	if isCursor {
-		line = "> " + line
-	} else {
-		line = "  " + line
-	}
-
-	if maxWidth > 0 && len(line) > maxWidth {
-		line = line[:maxWidth-3] + "..."
-	}
-
-	return line
+	return c.style.renderRow(isCursor, isEditing, f.Required, explicit != "", label, valueDisplay, maxWidth)
 }

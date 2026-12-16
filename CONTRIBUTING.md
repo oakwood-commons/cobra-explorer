@@ -89,7 +89,7 @@ test: add integration tests for the command builder
 
 ### Architecture
 
-- The public API is defined in the root package (`explore.go`, `options.go`, `doc.go`)
+- The public API is defined in the `explore/` package (`explore/explore.go`, `explore/options.go`, `explore/doc.go`)
 - All implementation lives under `internal/`
 - TUI components follow the [Bubble Tea](https://github.com/charmbracelet/bubbletea) Elm architecture (Model, Update, View)
 - The Cobra command tree is introspected but never mutated

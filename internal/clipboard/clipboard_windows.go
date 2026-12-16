@@ -15,7 +15,9 @@ func newPlatformClipboard() Clipboard {
 }
 
 func (c *windowsClipboard) Write(text string) error {
-	cmd := exec.CommandContext(context.Background(), "clip.exe")
+	ctx, cancel := context.WithTimeout(context.Background(), clipboardTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "clip.exe")
 	cmd.Stdin = strings.NewReader(text)
 	return cmd.Run()
 }

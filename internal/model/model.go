@@ -1,11 +1,14 @@
 package model
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/spf13/cobra"
 
@@ -31,6 +34,41 @@ type ExitCommandMsg struct {
 	Command string
 }
 
+// flagSuggestionsMsg delivers asynchronously computed Cobra completion
+// suggestions for a flag currently being edited.
+type flagSuggestionsMsg struct {
+	nodeKey     string
+	flagName    string
+	suggestions []string
+}
+
+// copyResultMsg delivers the outcome of an asynchronous native clipboard write.
+type copyResultMsg struct {
+	cmdStr string
+	err    error
+}
+
+// commandDraft preserves a command's entered flags and positional arguments
+// across tree navigation within the same TUI session.
+type commandDraft struct {
+	built      *builder.BuiltCommand
+	argSpecs   []tree.ArgInfo
+	argInputs  []flaginput.FlagInput
+	argValues  []string
+	argsErr    error
+	flagInputs []flaginput.FlagInput
+}
+
+// Clipboard copy feedback states.
+type copyState int
+
+const (
+	copyNone copyState = iota
+	copyOK
+	copyOSC52
+	copyFailed
+)
+
 // Model is the top-level Bubble Tea model.
 type Model struct {
 	treeRoot *tree.CommandNode
@@ -41,13 +79,25 @@ type Model struct {
 	theme    theme.Theme
 
 	// Current command state.
-	built       *builder.BuiltCommand
-	flagInputs  []flaginput.FlagInput
-	flagCursor  int
-	flagScroll  int
-	cmdScroll   int
-	editing     bool
-	descContent string
+	built         *builder.BuiltCommand
+	argSpecs      []tree.ArgInfo
+	argInputs     []flaginput.FlagInput
+	argValues     []string
+	argsErr       error // cached BuiltCommand.ArgsError() so View() does not re-invoke cmd.Args per frame
+	flagInputs    []flaginput.FlagInput
+	flagCursor    int
+	flagScroll    int
+	cmdScroll     int
+	editing       bool
+	editErr       string
+	descContent   string
+	descLineCount int    // wrapped line count of command descContent (independent of flag detail viewport)
+	descSubject   string // tracks displayed viewport subject to reset scroll only on subject switch
+
+	// Session caches.
+	drafts            map[string]commandDraft
+	suggestionCache   map[string][]string
+	suggestionPending map[string]bool
 
 	// Focus.
 	zone  int
@@ -56,7 +106,7 @@ type Model struct {
 	// Status.
 	binaryName  string
 	showHidden  bool
-	copied      bool
+	copyStatus  copyState
 	exitCommand string
 	width       int
 	height      int
@@ -69,14 +119,22 @@ type Options struct {
 	Theme      theme.Theme
 	ThemeSet   bool
 	ShowHidden bool
+	ExcludeCmd *cobra.Command
+	Clipboard  clipboard.Clipboard // optional; defaults to clipboard.New()
 }
 
 // New creates a new Model.
 func New(root *cobra.Command, opts Options) Model {
-	treeRoot := tree.BuildTree(root, tree.BuildOptions{
-		ShowHidden:   opts.ShowHidden,
-		ExcludeNames: []string{"explore"},
-	})
+	buildOpts := tree.BuildOptions{
+		ShowHidden:     opts.ShowHidden,
+		ShowDeprecated: true,
+		BinaryName:     opts.BinaryName,
+		ExcludeCmd:     opts.ExcludeCmd,
+	}
+	if opts.ExcludeCmd == nil {
+		buildOpts.ExcludeTopLevelNames = []string{"explore"}
+	}
+	treeRoot := tree.BuildTree(root, buildOpts)
 	th := opts.Theme
 	if !opts.ThemeSet {
 		th = theme.Default()
@@ -86,16 +144,24 @@ func New(root *cobra.Command, opts Options) Model {
 		binaryName = root.Name()
 	}
 
+	clip := opts.Clipboard
+	if clip == nil {
+		clip = clipboard.New()
+	}
+
 	m := Model{
-		treeRoot:   treeRoot,
-		treeM:      tree.NewModel(treeRoot, th),
-		descVP:     viewport.New(viewport.WithWidth(80), viewport.WithHeight(10)),
-		clip:       clipboard.New(),
-		theme:      th,
-		binaryName: binaryName,
-		showHidden: opts.ShowHidden,
-		zone:       ZoneTree,
-		zones:      []int{ZoneTree, ZoneCommand},
+		treeRoot:          treeRoot,
+		treeM:             tree.NewModel(treeRoot, th).SetFocused(true),
+		descVP:            viewport.New(viewport.WithWidth(80), viewport.WithHeight(10)),
+		clip:              clip,
+		theme:             th,
+		binaryName:        binaryName,
+		showHidden:        opts.ShowHidden,
+		zone:              ZoneTree,
+		zones:             []int{ZoneTree, ZoneCommand},
+		drafts:            make(map[string]commandDraft),
+		suggestionCache:   make(map[string][]string),
+		suggestionPending: make(map[string]bool),
 	}
 	m.descVP.Style = m.theme.Body
 	m.selectNode(treeRoot)
@@ -145,16 +211,61 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleCmd(msg)
 		}
 
+	case tea.PasteMsg:
+		if m.editing && m.totalInputs() > 0 {
+			fi, _ := m.inputAt(m.flagCursor)
+			if ph, ok := fi.(flaginput.PasteHandler); ok {
+				fi = ph.HandlePaste(msg)
+				m.setInputAt(m.flagCursor, fi)
+				m.refreshEditErr(fi)
+			}
+		}
+		return m, nil
+
+	case flagSuggestionsMsg:
+		cacheKey := suggestionCacheKey(msg.nodeKey, msg.flagName)
+		delete(m.suggestionPending, cacheKey)
+		m.suggestionCache[cacheKey] = msg.suggestions
+		if m.editing && m.built != nil && m.built.Node.CommandString() == msg.nodeKey && m.totalInputs() > 0 {
+			fi, argIdx := m.inputAt(m.flagCursor)
+			if argIdx < 0 && fi.Flag().Name == msg.flagName {
+				if sug, ok := fi.(flaginput.Suggester); ok {
+					sug.SetSuggestions(msg.suggestions)
+				}
+			}
+		}
+		return m, nil
+
+	case copyResultMsg:
+		// Drop stale results if the user switched commands or edited flags
+		// while the clipboard command was running.
+		if m.built == nil || m.built.String() != msg.cmdStr {
+			return m, nil
+		}
+		switch {
+		case msg.err == nil:
+			m.copyStatus = copyOK
+		case errors.Is(msg.err, clipboard.ErrUnavailable):
+			m.copyStatus = copyOSC52
+		default:
+			m.copyStatus = copyFailed
+		}
+		m.clampCmdScroll()
+		// Always emit OSC 52 as well: complements native copy inside tmux/SSH
+		// and serves as a fallback when a native clipboard helper fails (e.g.
+		// stale DISPLAY over SSH).
+		return m, tea.SetClipboard(msg.cmdStr)
+
 	case tree.CommandHighlightedMsg:
 		m.selectNode(msg.Node)
 		return m, nil
 
 	case tree.CommandSelectedMsg:
 		m.selectNode(msg.Node)
-		if len(m.flagInputs) > 0 {
-			m.zone = ZoneFlags
+		if m.totalInputs() > 0 {
+			m.setZone(ZoneFlags)
 		} else {
-			m.zone = ZoneCommand
+			m.setZone(ZoneCommand)
 		}
 		return m, nil
 
@@ -188,56 +299,155 @@ func (m Model) handleDesc(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleFlags(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	if len(m.flagInputs) == 0 {
+	total := m.totalInputs()
+	if total == 0 {
 		return m, nil
 	}
 	switch msg.String() {
 	case "j", "down":
-		if m.flagCursor < len(m.flagInputs)-1 {
+		if m.flagCursor < total-1 {
 			m.flagCursor++
 			m.scrollFlags()
+			m.syncDescViewport()
 		}
 	case "k", "up":
 		if m.flagCursor > 0 {
 			m.flagCursor--
 			m.scrollFlags()
+			m.syncDescViewport()
 		}
+	case "pgdown", "ctrl+d":
+		m.descVP.HalfPageDown()
+	case "pgup", "ctrl+u":
+		m.descVP.HalfPageUp()
 	case "enter":
-		fi := m.flagInputs[m.flagCursor]
-		if fi.Flag().Type == "bool" {
-			m.toggleBool(m.flagCursor)
-		} else {
-			m.editing = true
-			m.flagInputs[m.flagCursor] = fi.Focus()
+		fi, argIdx := m.inputAt(m.flagCursor)
+		if argIdx < 0 && fi.Flag().Type == "bool" {
+			m.toggleBool(m.flagCursor - len(m.argInputs))
+			return m, nil
 		}
+		m.editing = true
+		fi = fi.Focus()
+		m.setInputAt(m.flagCursor, fi)
+		return m, m.maybeLoadSuggestions(fi, argIdx)
 	case "space":
-		if m.flagInputs[m.flagCursor].Flag().Type == "bool" {
-			m.toggleBool(m.flagCursor)
+		fi, argIdx := m.inputAt(m.flagCursor)
+		if argIdx < 0 && fi.Flag().Type == "bool" {
+			m.toggleBool(m.flagCursor - len(m.argInputs))
+		}
+	case "+", "-":
+		fi, argIdx := m.inputAt(m.flagCursor)
+		if argIdx < 0 && fi.Flag().Type == "count" {
+			fi = fi.HandleKey(msg)
+			m.setInputAt(m.flagCursor, fi)
+			if fi.Value() == "" {
+				m.built.UnsetFlag(fi.Flag().Name)
+			} else {
+				m.built.SetFlag(fi.Flag().Name, fi.Value())
+			}
+			m.copyStatus = copyNone
+			m.clampCmdScroll()
 		}
 	}
 	return m, nil
 }
 
+func suggestionCacheKey(nodeKey, flagName string) string {
+	return nodeKey + "\x00" + flagName
+}
+
+func (m *Model) maybeLoadSuggestions(fi flaginput.FlagInput, argIdx int) tea.Cmd {
+	if argIdx >= 0 || m.built == nil {
+		return nil
+	}
+	f := fi.Flag()
+	if f.CompletionFunc == nil {
+		return nil
+	}
+	sug, ok := fi.(flaginput.Suggester)
+	if !ok {
+		return nil
+	}
+	nodeKey := m.built.Node.CommandString()
+	cacheKey := suggestionCacheKey(nodeKey, f.Name)
+	if cached, found := m.suggestionCache[cacheKey]; found {
+		sug.SetSuggestions(cached)
+		return nil
+	}
+	// Avoid launching duplicate concurrent calls if the user leaves and
+	// re-enters edit mode while a previous callback is still in flight.
+	if m.suggestionPending[cacheKey] {
+		return nil
+	}
+	m.suggestionPending[cacheKey] = true
+	fn := f.CompletionFunc
+	flagName := f.Name
+	return func() tea.Msg {
+		return flagSuggestionsMsg{
+			nodeKey:     nodeKey,
+			flagName:    flagName,
+			suggestions: fn(""),
+		}
+	}
+}
+
 func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	fi, argIdx := m.inputAt(m.flagCursor)
 	switch msg.String() {
 	case "enter", "tab":
-		fi := m.flagInputs[m.flagCursor].Blur()
-		m.flagInputs[m.flagCursor] = fi
-		m.built.SetFlag(fi.Flag().Name, fi.Value())
+		if err := fi.Validate(); err != nil {
+			m.editErr = err.Error()
+			m.syncDescViewport()
+			return m, nil
+		}
+		fi = fi.Blur()
+		m.setInputAt(m.flagCursor, fi)
+		switch {
+		case argIdx >= 0:
+			m.argValues[argIdx] = fi.Value()
+			m.syncArgs()
+		case fi.Value() == "":
+			m.built.UnsetFlag(fi.Flag().Name)
+		default:
+			m.built.SetFlag(fi.Flag().Name, fi.Value())
+		}
 		m.editing = false
+		m.editErr = ""
+		m.copyStatus = copyNone
+		m.clampCmdScroll()
+		m.syncDescViewport()
 	case "esc":
-		fi := m.flagInputs[m.flagCursor]
 		oldVal := ""
-		if m.built != nil {
+		if argIdx >= 0 {
+			oldVal = m.argValues[argIdx]
+		} else if m.built != nil {
 			oldVal = m.built.FlagValues[fi.Flag().Name]
 		}
-		m.flagInputs[m.flagCursor] = fi.Blur().SetValue(oldVal)
+		m.setInputAt(m.flagCursor, fi.Blur().SetValue(oldVal))
 		m.editing = false
+		m.editErr = ""
+		m.syncDescViewport()
 	default:
-		fi := m.flagInputs[m.flagCursor]
-		m.flagInputs[m.flagCursor] = fi.HandleKey(msg)
+		fi = fi.HandleKey(msg)
+		m.setInputAt(m.flagCursor, fi)
+		m.refreshEditErr(fi)
 	}
 	return m, nil
+}
+
+func (m *Model) refreshEditErr(fi flaginput.FlagInput) {
+	// Once a validation error is showing, keep it synced to the live buffer
+	// so non-editing keys (arrows) don't hide it and fixing the input clears
+	// it immediately.
+	if m.editErr == "" {
+		return
+	}
+	if err := fi.Validate(); err != nil {
+		m.editErr = err.Error()
+	} else {
+		m.editErr = ""
+	}
+	m.syncDescViewport()
 }
 
 func (m Model) handleCmd(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -248,8 +458,21 @@ func (m Model) handleCmd(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	case "c":
 		if m.built != nil {
-			_ = m.clip.Write(m.built.String())
-			m.copied = true
+			cmdStr := m.built.String()
+			if !m.clip.Available() {
+				// No native clipboard tool (e.g. headless SSH or container):
+				// fall back immediately to terminal OSC 52 via Bubble Tea.
+				m.copyStatus = copyOSC52
+				m.clampCmdScroll()
+				return m, tea.SetClipboard(cmdStr)
+			}
+			clip := m.clip
+			return m, func() tea.Msg {
+				return copyResultMsg{
+					cmdStr: cmdStr,
+					err:    clip.Write(cmdStr),
+				}
+			}
 		}
 	case "l", "right":
 		m.cmdScroll++
@@ -284,7 +507,7 @@ func (m Model) cmdMaxScroll() int {
 		return 0
 	}
 	plain, _ := m.builtCmdParts()
-	maxScroll := len([]rune(plain)) - (m.cmdBarAvail() - m.copiedBadgeWidth())
+	maxScroll := lipgloss.Width(plain) - (m.cmdBarAvail() - m.copyBadgeWidth())
 	if maxScroll < 0 {
 		maxScroll = 0
 	}
@@ -304,43 +527,83 @@ func (m *Model) clampCmdScroll() {
 
 // --- State management ---
 
-// selectNode updates all state for a newly highlighted/selected node.
+// selectNode updates all state for a newly highlighted/selected node,
+// saving and restoring per-command drafts across tree navigation.
 func (m *Model) selectNode(node *tree.CommandNode) {
+	// Save the outgoing command's draft only when the user actually entered
+	// flag or argument values; remove any stale draft if cleared back to empty.
+	if m.built != nil {
+		outKey := m.built.Node.CommandString()
+		if len(m.built.FlagValues) > 0 || len(m.built.Args) > 0 {
+			m.drafts[outKey] = commandDraft{
+				built:      m.built,
+				argSpecs:   m.argSpecs,
+				argInputs:  m.argInputs,
+				argValues:  append([]string(nil), m.argValues...),
+				argsErr:    m.argsErr,
+				flagInputs: m.flagInputs,
+			}
+		} else {
+			delete(m.drafts, outKey)
+		}
+	}
+
 	m.descContent = m.buildDescription(node)
 	if node.Runnable {
-		m.built = builder.NewBuiltCommand(node)
-		m.flagInputs = createFlagInputs(node)
+		key := node.CommandString()
+		if draft, ok := m.drafts[key]; ok && draft.built.Node == node {
+			m.built = draft.built
+			m.argSpecs = draft.argSpecs
+			m.argInputs = draft.argInputs
+			m.argValues = append([]string(nil), draft.argValues...)
+			m.argsErr = draft.argsErr
+			m.flagInputs = draft.flagInputs
+		} else {
+			m.built = builder.NewBuiltCommand(node)
+			m.argSpecs = buildArgSpecs(node)
+			m.argInputs = createArgInputs(m.argSpecs)
+			m.argValues = make([]string, len(m.argSpecs))
+			m.argsErr = m.built.ArgsError()
+			m.flagInputs = createFlagInputs(node)
+		}
+		labelW := flaginput.ComputeLabelWidth(m.argInputs, m.flagInputs)
+		flaginput.ApplyStyle(m.theme, labelW, m.argInputs, m.flagInputs)
 	} else {
 		m.built = nil
+		m.argSpecs = nil
+		m.argInputs = nil
+		m.argValues = nil
+		m.argsErr = nil
 		m.flagInputs = nil
 	}
 	m.flagCursor = 0
 	m.flagScroll = 0
 	m.cmdScroll = 0
 	m.editing = false
-	m.copied = false
+	m.editErr = ""
+	m.copyStatus = copyNone
 
 	if m.width > 0 {
 		m.reflow()
 	}
 	m.recomputeZones()
 	if !m.zoneActive(m.zone) {
-		m.zone = ZoneTree
+		m.setZone(ZoneTree)
+	} else {
+		m.syncDescViewport()
 	}
 }
 
 // reflow recalculates layout and syncs all child sizes.
 // This is the ONLY place layout and child dimensions are set.
 func (m *Model) reflow() {
-	// 1. Compute viewport width (horizontal layout is content-independent).
-	treeOuterW := int(float64(m.width) * layout.TreeWidthPct)
-	rightOuterW := m.width - treeOuterW
-	rightInnerW := rightOuterW - layout.BorderSize
-	if rightInnerW < 1 {
-		rightInnerW = 1
-	}
+	// 1. Compute layout width first using CalculateFit so narrow terminals
+	// (between HardMinTermW and MinTermW) never soft-wrap panel borders.
+	initial := layout.CalculateFit(m.width, m.height, layout.ContentHints{
+		FlagContentRows: m.totalInputs(),
+	})
 	// Viewport gets the full inner width minus 1 col for scrollbar.
-	vpW := rightInnerW - 1
+	vpW := initial.DescInnerW - 1
 	if vpW < 1 {
 		vpW = 1
 	}
@@ -350,13 +613,14 @@ func (m *Model) reflow() {
 	// unwrapped lines), so wrap on word boundaries before handing it the text.
 	m.descVP.SetWidth(vpW)
 	m.descVP.SetContent(lipgloss.Wrap(m.descContent, vpW, ""))
+	m.descLineCount = m.descVP.TotalLineCount()
 
-	// 3. Compute layout with actual wrapped line count.
+	// 3. Compute final layout with actual wrapped line count.
 	hints := layout.ContentHints{
-		DescContentRows: m.descVP.TotalLineCount(),
-		FlagContentRows: len(m.flagInputs),
+		DescContentRows: m.descLineCount,
+		FlagContentRows: m.totalInputs(),
 	}
-	m.ly = layout.Calculate(m.width, m.height, hints)
+	m.ly = layout.CalculateFit(m.width, m.height, hints)
 
 	// 4. Sync child component sizes from layout.
 	// Tree content area = innerH - 1 title row. Reserve 1 col for scrollbar.
@@ -367,17 +631,25 @@ func (m *Model) reflow() {
 	m.treeM = m.treeM.SetSize(treeContentW, layout.ContentRows(m.ly.TreeInnerH))
 	// Viewport height = desc content rows (innerH - 1 title row).
 	m.descVP.SetHeight(layout.ContentRows(m.ly.DescInnerH))
-	m.descVP.GotoTop()
+	m.descSubject = ""
+	m.syncDescViewport()
 }
 
 // --- Zone management ---
 
+func (m *Model) setZone(z int) {
+	m.zone = z
+	m.treeM = m.treeM.SetFocused(m.zone == ZoneTree)
+	m.clampCmdScroll()
+	m.syncDescViewport()
+}
+
 func (m *Model) recomputeZones() {
 	m.zones = []int{ZoneTree}
-	if m.descVP.TotalLineCount() > m.descVP.Height() {
+	if m.descLineCount > m.descVP.Height() {
 		m.zones = append(m.zones, ZoneDesc)
 	}
-	if len(m.flagInputs) > 0 {
+	if m.totalInputs() > 0 {
 		m.zones = append(m.zones, ZoneFlags)
 	}
 	if m.built != nil {
@@ -388,7 +660,41 @@ func (m *Model) recomputeZones() {
 func (m *Model) cycleZone(dir int) {
 	idx := m.zoneIndex()
 	idx = (idx + dir + len(m.zones)) % len(m.zones)
-	m.zone = m.zones[idx]
+	m.setZone(m.zones[idx])
+}
+
+// syncDescViewport loads either the active command description or the focused
+// flag/argument details into descVP so both share word wrapping and scrolling.
+func (m *Model) syncDescViewport() {
+	vpW := m.ly.DescInnerW - 1
+	if vpW < 1 {
+		vpW = m.descVP.Width()
+	}
+	if vpW < 1 {
+		vpW = 80
+	}
+
+	content := m.descContent
+	subject := "cmd:"
+	if c := m.treeM.Cursor(); c != nil {
+		subject += c.CommandString()
+	}
+	if flagContent := m.descBodyContent(); flagContent != "" {
+		content = flagContent
+		fi, argIdx := m.inputAt(m.flagCursor)
+		if argIdx >= 0 {
+			subject = fmt.Sprintf("arg:%s:%d", subject, argIdx)
+		} else {
+			subject = fmt.Sprintf("flag:%s:%s", subject, fi.Flag().Name)
+		}
+	}
+
+	m.descVP.SetWidth(vpW)
+	m.descVP.SetContent(lipgloss.Wrap(content, vpW, ""))
+	if subject != m.descSubject {
+		m.descVP.GotoTop()
+		m.descSubject = subject
+	}
 }
 
 func (m Model) zoneIndex() int {
@@ -414,12 +720,21 @@ func (m Model) zoneActive(z int) bool {
 func (m *Model) toggleBool(idx int) {
 	fi := m.flagInputs[idx]
 	if fi.Value() == "true" {
-		fi = fi.SetValue("")
+		fi = fi.SetValue("false")
 	} else {
 		fi = fi.SetValue("true")
 	}
 	m.flagInputs[idx] = fi
-	m.built.SetFlag(fi.Flag().Name, fi.Value())
+
+	f := fi.Flag()
+	if (f.DefValue == "true" && fi.Value() == "true") ||
+		(f.DefValue != "true" && fi.Value() != "true") {
+		m.built.UnsetFlag(f.Name)
+	} else {
+		m.built.SetFlag(f.Name, fi.Value())
+	}
+	m.copyStatus = copyNone
+	m.clampCmdScroll()
 }
 
 func (m *Model) scrollFlags() {
@@ -447,7 +762,11 @@ func (m Model) buildDescription(node *tree.CommandNode) string {
 		sb.WriteString("DEPRECATED: " + node.Deprecated + "\n\n")
 	}
 	if node.Runnable {
-		sb.WriteString("Usage: " + node.CommandString() + " [flags]\n\n")
+		use := node.UseLine
+		if use == "" {
+			use = node.CommandString() + " [flags]"
+		}
+		sb.WriteString("Usage: " + use + "\n\n")
 	}
 	if len(node.Aliases) > 0 {
 		sb.WriteString("Aliases: " + strings.Join(node.Aliases, ", ") + "\n\n")
@@ -483,6 +802,16 @@ func (m Model) View() tea.View {
 	if !m.ready {
 		return newAltView("Initializing...")
 	}
+	if m.width < layout.HardMinTermW || m.height < layout.HardMinTermH {
+		msg := fmt.Sprintf("Terminal too small (min %dx%d)", layout.HardMinTermW, layout.HardMinTermH)
+		if m.width > 0 {
+			msg = ansi.Truncate(msg, m.width, "")
+		}
+		placed := lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center,
+			m.theme.Warning.Render(msg),
+			lipgloss.WithWhitespaceStyle(m.theme.Whitespace))
+		return newAltView(placed)
+	}
 
 	header := m.headerBar()
 
@@ -493,7 +822,7 @@ func (m Model) View() tea.View {
 		m.descTitle()+"\n"+m.descBody())
 
 	flagsPanel := m.borderedPanel(m.zone == ZoneFlags, m.ly.FlagsInnerW, m.ly.FlagsInnerH,
-		m.theme.Subheading.Render("Flags")+"\n"+m.flagsBody())
+		m.theme.Subheading.Render(m.inputsPanelTitle())+"\n"+m.flagsBody())
 
 	right := lipgloss.JoinVertical(lipgloss.Left, descPanel, flagsPanel)
 	body := lipgloss.JoinHorizontal(lipgloss.Top, treePanel, right)
@@ -501,27 +830,56 @@ func (m Model) View() tea.View {
 	cmdBar := m.borderedPanel(m.zone == ZoneCommand, m.ly.CmdBarInnerW, m.ly.CmdBarInnerH,
 		m.cmdBarContent())
 
-	footer := m.theme.Dim.Width(m.width).Render("  " + m.footerHints())
+	footer := m.footerBar()
 
 	view := lipgloss.JoinVertical(lipgloss.Left, header, body, cmdBar, footer)
 	return newAltView(m.theme.Base.Width(m.width).Height(m.height).Render(view))
+}
+
+func (m Model) footerBar() string {
+	var text string
+	style := m.theme.Dim
+	if m.zone == ZoneFlags && m.editing && m.editErr != "" {
+		text = "  " + m.editErr + "  (fix or Esc: cancel)"
+		style = m.theme.Error
+	} else {
+		text = "  " + m.footerHints()
+	}
+	if m.width > 0 {
+		text = ansi.Truncate(text, m.width, "")
+	}
+	return style.Width(m.width).Render(text)
 }
 
 // headerBar renders the title pill filled to the full terminal width so the
 // theme background covers the whole header row.
 func (m Model) headerBar() string {
 	pill := m.theme.Title.Render(" " + m.binaryName + " explore ")
+	if m.width > 0 && lipgloss.Width(pill) > m.width {
+		pill = ansi.Truncate(pill, m.width, "")
+	}
 	return lipgloss.PlaceHorizontal(m.width, lipgloss.Left, pill,
-		lipgloss.WithWhitespaceStyle(lipgloss.NewStyle().Background(m.theme.BackgroundColor())))
+		lipgloss.WithWhitespaceStyle(m.theme.Whitespace))
 }
 
 // borderedPanel sizes content to exact inner dimensions, then wraps in a border.
-// lipgloss.Place pads but does NOT truncate, so we truncate to exactly h lines.
+// lipgloss.Place pads but does NOT truncate, so we clip both width and height.
 func (m Model) borderedPanel(focused bool, w, h int, content string) string {
-	placed := lipgloss.Place(w, h, lipgloss.Left, lipgloss.Top, content,
-		lipgloss.WithWhitespaceStyle(lipgloss.NewStyle().Background(m.theme.BackgroundColor())))
+	rawLines := strings.Split(content, "\n")
+	if len(rawLines) > h {
+		rawLines = rawLines[:h]
+	}
+	for i, line := range rawLines {
+		if w > 0 && lipgloss.Width(line) > w {
+			rawLines[i] = ansi.Truncate(line, w, "")
+		}
+	}
+	clipped := strings.Join(rawLines, "\n")
 
-	// Truncate to exactly h lines (Place doesn't clip overflow).
+	placed := lipgloss.Place(w, h, lipgloss.Left, lipgloss.Top, clipped,
+		lipgloss.WithWhitespaceStyle(m.theme.Whitespace))
+
+	// Guard against any extra lines from Place.
 	lines := strings.Split(placed, "\n")
 	if len(lines) > h {
 		lines = lines[:h]
@@ -536,9 +894,13 @@ func (m Model) borderedPanel(focused bool, w, h int, content string) string {
 }
 
 func (m Model) descTitle() string {
-	// Show flag name when flags zone is focused.
-	if m.zone == ZoneFlags && len(m.flagInputs) > 0 {
-		f := m.flagInputs[m.flagCursor].Flag()
+	// Show focused argument or flag name when the inputs zone is focused.
+	if m.zone == ZoneFlags && m.totalInputs() > 0 {
+		fi, argIdx := m.inputAt(m.flagCursor)
+		if argIdx >= 0 {
+			return m.theme.Subheading.Render("arg: " + m.argSpecs[argIdx].Name)
+		}
+		f := fi.Flag()
 		title := "--" + f.Name
 		if f.Shorthand != "" {
 			title = "-" + f.Shorthand + ", " + title
@@ -553,20 +915,50 @@ func (m Model) descTitle() string {
 }
 
 func (m Model) descBodyContent() string {
-	// When flags zone is focused, show flag details instead of command description.
-	if m.zone == ZoneFlags && len(m.flagInputs) > 0 {
-		return m.buildFlagDetail(m.flagInputs[m.flagCursor].Flag())
+	// When inputs zone is focused, show argument or flag details instead of command description.
+	if m.zone == ZoneFlags && m.totalInputs() > 0 {
+		fi, argIdx := m.inputAt(m.flagCursor)
+		if argIdx >= 0 {
+			return m.buildArgDetail(argIdx, m.argSpecs[argIdx])
+		}
+		return m.buildFlagDetail(fi.Flag())
 	}
 	return ""
+}
+
+func (m Model) buildArgDetail(idx int, arg tree.ArgInfo) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Positional argument #%d\n\n", idx+1)
+	if arg.Required {
+		sb.WriteString("Required: yes\n")
+	} else {
+		sb.WriteString("Required: optional (unless required by command args validator)\n")
+	}
+	if arg.Variadic {
+		sb.WriteString("Variadic: yes (comma-separated values; individual values cannot contain commas)\n")
+	}
+	if len(arg.ValidValues) > 0 {
+		sb.WriteString("\nValid values:\n")
+		for _, v := range arg.ValidValues {
+			sb.WriteString("  - " + v + "\n")
+		}
+	}
+	return sb.String()
 }
 
 func (m Model) buildFlagDetail(f tree.FlagInfo) string {
 	var sb strings.Builder
 
+	if m.editing && m.editErr != "" {
+		sb.WriteString(m.theme.Error.Render("Error: "+m.editErr) + "\n\n")
+	}
 	if f.Usage != "" {
 		sb.WriteString(f.Usage + "\n\n")
 	}
 	sb.WriteString("Type: " + f.Type + "\n")
+	if f.Type == "stringArray" {
+		sb.WriteString("Multi-value: Alt+Enter or Ctrl+N adds another entry (commas stay literal)\n")
+	}
 	if f.DefValue != "" && f.DefValue != "0" && f.DefValue != "false" && f.DefValue != "[]" {
 		sb.WriteString("Default: " + f.DefValue + "\n")
 	}
@@ -575,6 +967,11 @@ func (m Model) buildFlagDetail(f tree.FlagInfo) string {
 	}
 	if f.Inherited {
 		sb.WriteString("Inherited: yes (from parent command)\n")
+	}
+	if m.built != nil {
+		writeFlagGroupPeers(&sb, "Required together with: ", f.Name, m.built.Node.RequiredTogether)
+		writeFlagGroupPeers(&sb, "One required with: ", f.Name, m.built.Node.OneRequired)
+		writeFlagGroupPeers(&sb, "Mutually exclusive with: ", f.Name, m.built.Node.MutuallyExclusive)
 	}
 	if f.Deprecated != "" {
 		sb.WriteString("\nDEPRECATED: " + f.Deprecated + "\n")
@@ -586,6 +983,23 @@ func (m Model) buildFlagDetail(f tree.FlagInfo) string {
 		}
 	}
 	return sb.String()
+}
+
+func writeFlagGroupPeers(sb *strings.Builder, label, flagName string, groups [][]string) {
+	for _, group := range groups {
+		var peers []string
+		found := false
+		for _, member := range group {
+			if member == flagName {
+				found = true
+			} else {
+				peers = append(peers, "--"+member)
+			}
+		}
+		if found && len(peers) > 0 {
+			sb.WriteString(label + strings.Join(peers, ", ") + "\n")
+		}
+	}
 }
 
 func (m Model) treeBody() string {
@@ -602,12 +1016,6 @@ func (m Model) treeBody() string {
 }
 
 func (m Model) descBody() string {
-	// Show flag details directly when flags zone is focused. Wrap to the panel
-	// inner width so a long flag usage line can't overflow the panel and blow
-	// up the surrounding layout (borderedPanel clips the height afterwards).
-	if flagContent := m.descBodyContent(); flagContent != "" {
-		return m.theme.Body.Width(m.ly.DescInnerW).Render(flagContent)
-	}
 	content := m.descVP.View()
 	if m.descVP.TotalLineCount() > m.descVP.Height() {
 		bar := scrollbar.Render(m.descVP.Height(), m.descVP.TotalLineCount(), m.descVP.YOffset(),
@@ -617,8 +1025,22 @@ func (m Model) descBody() string {
 	return content
 }
 
+func (m Model) inputsPanelTitle() string {
+	hasArgs := len(m.argInputs) > 0
+	hasFlags := len(m.flagInputs) > 0
+	switch {
+	case hasArgs && hasFlags:
+		return "Arguments & Flags"
+	case hasArgs:
+		return "Arguments"
+	default:
+		return "Flags"
+	}
+}
+
 func (m Model) flagsBody() string {
-	if len(m.flagInputs) == 0 {
+	total := m.totalInputs()
+	if total == 0 {
 		if m.built == nil {
 			return m.theme.Dim.Render("  Select a runnable command")
 		}
@@ -630,24 +1052,25 @@ func (m Model) flagsBody() string {
 		vis = 1
 	}
 	end := m.flagScroll + vis
-	if end > len(m.flagInputs) {
-		end = len(m.flagInputs)
+	if end > total {
+		end = total
 	}
 
 	var sb strings.Builder
+	indent := m.theme.Whitespace.Render("  ")
 	for i := m.flagScroll; i < end; i++ {
-		fi := m.flagInputs[i]
+		fi, _ := m.inputAt(i)
 		cur := i == m.flagCursor && m.zone == ZoneFlags
 		edit := m.editing && cur
-		sb.WriteString("  " + fi.Render(cur, edit, m.ly.FlagsInnerW-3) + "\n")
+		sb.WriteString(indent + fi.Render(cur, edit, m.ly.FlagsInnerW-3) + "\n")
 	}
 
 	content := sb.String()
-	if len(m.flagInputs) > vis {
+	if total > vis {
 		// Pad content to fill panel width minus scrollbar column so bar is at far right.
 		colW := m.ly.FlagsInnerW - 1
 		content = m.theme.Body.Width(colW).Render(content)
-		bar := scrollbar.Render(vis, len(m.flagInputs), m.flagScroll,
+		bar := scrollbar.Render(vis, total, m.flagScroll,
 			m.theme.Scrollbar)
 		content = lipgloss.JoinHorizontal(lipgloss.Top, content, bar)
 	}
@@ -661,22 +1084,19 @@ func (m Model) cmdBarContent() string {
 
 	plain, styled := m.builtCmdParts()
 
-	// Reserve space at the right edge for the copied confirmation so it stays
+	// Reserve space at the right edge for the copy status badge so it stays
 	// visible regardless of the horizontal scroll position.
-	badge := ""
-	if m.zone == ZoneCommand && m.copied {
-		badge = "  " + m.theme.Success.Render("✓ Copied")
-	}
+	_, badge := m.copyBadge()
 
 	// Columns available for command text after the "> " prefix, the preview
-	// style's horizontal padding, and the (optional) copied badge.
-	avail := m.cmdBarAvail() - m.copiedBadgeWidth()
+	// style's horizontal padding, and the (optional) copy status badge.
+	avail := m.cmdBarAvail() - m.copyBadgeWidth()
 	if avail < 1 {
 		avail = 1
 	}
 
 	var body string
-	if len([]rune(plain)) <= avail {
+	if lipgloss.Width(plain) <= avail {
 		// Everything fits: render the fully styled version unchanged.
 		body = styled
 	} else {
@@ -688,13 +1108,32 @@ func (m Model) cmdBarContent() string {
 	return m.theme.CommandPreview.Render("> " + body + badge)
 }
 
-// copiedBadgeWidth returns the number of columns reserved on the right of the
-// command bar for the copied confirmation (0 when it is not showing).
-func (m Model) copiedBadgeWidth() int {
-	if m.zone == ZoneCommand && m.copied {
-		return 2 + lipgloss.Width("✓ Copied")
+func (m Model) copyBadge() (plain, styled string) {
+	if m.zone != ZoneCommand {
+		return "", ""
 	}
-	return 0
+	var label string
+	var style lipgloss.Style
+	switch m.copyStatus {
+	case copyNone:
+		return "", ""
+	case copyOK:
+		label, style = "✓ Copied", m.theme.Success
+	case copyOSC52:
+		label, style = "Sent (OSC 52)", m.theme.Success
+	case copyFailed:
+		label, style = "✗ Failed (OSC 52)", m.theme.Error
+	default:
+		return "", ""
+	}
+	return "  " + label, "  " + style.Render(label)
+}
+
+// copyBadgeWidth returns the number of columns reserved on the right of the
+// command bar for the copy status badge (0 when it is not showing).
+func (m Model) copyBadgeWidth() int {
+	plain, _ := m.copyBadge()
+	return lipgloss.Width(plain)
 }
 
 // builtCmdParts returns the command preview both as plain text (for width
@@ -707,23 +1146,33 @@ func (m Model) builtCmdParts() (plain, styled string) {
 		plain += "  " + s
 		styled += "  " + m.theme.Warning.Render(s)
 	}
+	if groupErrs := m.built.FlagGroupErrors(); len(groupErrs) > 0 {
+		s := "[" + strings.Join(groupErrs, "; ") + "]"
+		plain += "  " + s
+		styled += "  " + m.theme.Error.Render(s)
+	}
+	if m.argsErr != nil {
+		s := "[args: " + m.argsErr.Error() + "]"
+		plain += "  " + s
+		styled += "  " + m.theme.Warning.Render(s)
+	}
 	return plain, styled
 }
 
 // windowText returns a horizontally scrolled slice of s that fits within width
-// columns, adding "<"/">" overflow markers when content extends beyond the
-// visible window. scroll is the number of columns hidden on the left.
+// display columns (grapheme- and wide-character-safe), adding "<"/">" overflow
+// markers when content extends beyond the visible window. scroll is the number
+// of display columns hidden on the left.
 func windowText(s string, scroll, width int) string {
-	runes := []rune(s)
-	n := len(runes)
-	if n <= width {
+	totalW := lipgloss.Width(s)
+	if totalW <= width {
 		return s
 	}
 	if width < 3 {
 		width = 3
 	}
 
-	maxScroll := n - width
+	maxScroll := totalW - width
 	if scroll < 0 {
 		scroll = 0
 	}
@@ -734,24 +1183,40 @@ func windowText(s string, scroll, width int) string {
 	start := scroll
 	end := start + width
 	leftMark := start > 0
-	rightMark := end < n
+	rightMark := end < totalW
 
 	// Reserve a column for each marker so the total width stays constant.
+	maxSegW := width
 	if leftMark {
 		start++
+		maxSegW--
 	}
 	if rightMark {
 		end--
+		maxSegW--
 	}
 	if start > end {
 		start = end
+	}
+
+	seg := ansi.Cut(s, start, end)
+	// When start or end falls inside a 2-cell wide grapheme (CJK/emoji),
+	// ansi.Cut includes the whole glyph. Trim inward so markers + seg never
+	// exceed width display columns.
+	for lipgloss.Width(seg) > maxSegW && start < end {
+		if leftMark && !rightMark {
+			start++
+		} else {
+			end--
+		}
+		seg = ansi.Cut(s, start, end)
 	}
 
 	var b strings.Builder
 	if leftMark {
 		b.WriteString("<")
 	}
-	b.WriteString(string(runes[start:end]))
+	b.WriteString(seg)
 	if rightMark {
 		b.WriteString(">")
 	}
@@ -771,7 +1236,7 @@ func (m Model) footerHints() string {
 	case ZoneFlags:
 		return common + "  │  ↑/↓: navigate  Enter: edit  Space: toggle bool  │  q: quit"
 	case ZoneCommand:
-		return common + "  │  Enter: paste to terminal  c: copy  ←/→: scroll  │  q: quit"
+		return common + "  │  c: copy  Enter: paste  ←/→: scroll  │  q: quit"
 	}
 	return common + "  │  q: quit"
 }
@@ -788,4 +1253,91 @@ func createFlagInputs(node *tree.CommandNode) []flaginput.FlagInput {
 		inputs = append(inputs, flaginput.New(f))
 	}
 	return inputs
+}
+
+func buildArgSpecs(node *tree.CommandNode) []tree.ArgInfo {
+	if len(node.Args) > 0 {
+		return node.Args
+	}
+	if node.AcceptsArbitraryArgs {
+		return []tree.ArgInfo{{Name: "args", Raw: "[args...]", Variadic: true}}
+	}
+	// Lazily check if a command with no Use placeholders requires positional
+	// args via its Cobra Args validator (e.g. ExactArgs(2) with plain Use).
+	// Ignore panicked validators so we don't synthesize a spurious slot.
+	if node.ArgsValidator != nil {
+		if err := node.ArgsValidator(nil); err != nil && !errors.Is(err, tree.ErrArgsValidatorPanicked) {
+			return []tree.ArgInfo{{Name: "args", Raw: "<args...>", Required: true, Variadic: true}}
+		}
+	}
+	return nil
+}
+
+func createArgInputs(specs []tree.ArgInfo) []flaginput.FlagInput {
+	if len(specs) == 0 {
+		return nil
+	}
+	inputs := make([]flaginput.FlagInput, 0, len(specs))
+	for _, a := range specs {
+		inputs = append(inputs, flaginput.NewArg(a))
+	}
+	return inputs
+}
+
+func (m Model) totalInputs() int {
+	return len(m.argInputs) + len(m.flagInputs)
+}
+
+func (m Model) inputAt(idx int) (fi flaginput.FlagInput, argIdx int) {
+	if idx < len(m.argInputs) {
+		return m.argInputs[idx], idx
+	}
+	return m.flagInputs[idx-len(m.argInputs)], -1
+}
+
+func (m *Model) setInputAt(idx int, fi flaginput.FlagInput) {
+	if idx < len(m.argInputs) {
+		m.argInputs[idx] = fi
+		return
+	}
+	m.flagInputs[idx-len(m.argInputs)] = fi
+}
+
+func (m *Model) syncArgs() {
+	if m.built == nil {
+		return
+	}
+	var args []string
+	var firstEmptyIdx = -1
+	var slotErr error
+
+	for i, spec := range m.argSpecs {
+		val := m.argValues[i]
+		var slotItems []string
+		if val != "" {
+			if spec.Variadic {
+				for _, item := range strings.Split(val, ",") {
+					item = strings.TrimSpace(item)
+					if item != "" {
+						slotItems = append(slotItems, item)
+					}
+				}
+			} else {
+				slotItems = []string{val}
+			}
+		}
+		if len(slotItems) == 0 {
+			if firstEmptyIdx < 0 {
+				firstEmptyIdx = i
+			}
+			continue
+		}
+		if firstEmptyIdx >= 0 && slotErr == nil {
+			slotErr = fmt.Errorf("%s must be set before %s", m.argSpecs[firstEmptyIdx].Name, spec.Name)
+		}
+		args = append(args, slotItems...)
+	}
+	m.built.Args = args
+	m.built.ArgSlotError = slotErr
+	m.argsErr = m.built.ArgsError()
 }

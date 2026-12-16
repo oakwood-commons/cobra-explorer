@@ -87,6 +87,7 @@ func TestLight_UsesLightBackground(t *testing.T) {
 func TestBackgroundColor_MatchesBase(t *testing.T) {
 	th := theme.Default()
 	assert.Equal(t, th.Base.GetBackground(), th.BackgroundColor())
+	assert.Equal(t, th.Base.GetBackground(), th.Whitespace.GetBackground())
 }
 
 func TestTerminalThemes_HaveTransparentSurface(t *testing.T) {

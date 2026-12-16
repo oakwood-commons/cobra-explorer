@@ -12,14 +12,16 @@ type CommandNode struct {
 	// Documentation
 	Short      string
 	Long       string
+	UseLine    string // Full usage line including positional placeholders (respects BinaryName)
 	Example    string
 	Aliases    []string
 	Deprecated string
 
 	// Metadata
-	Hidden   bool
-	Runnable bool // true if the command has Run or RunE set
-	GroupID  string
+	Hidden             bool
+	Runnable           bool // true if the command has Run or RunE set
+	DisableFlagParsing bool
+	GroupID            string
 
 	// Flags (local to this command)
 	Flags []FlagInfo
@@ -29,7 +31,13 @@ type CommandNode struct {
 
 	// Flag relationship metadata (Cobra 1.8+)
 	RequiredTogether  [][]string
+	OneRequired       [][]string
 	MutuallyExclusive [][]string
+
+	// Positional argument metadata
+	Args                 []ArgInfo
+	ArgsValidator        func(args []string) error
+	AcceptsArbitraryArgs bool
 
 	// Hierarchy
 	Children []*CommandNode
@@ -41,6 +49,15 @@ type CommandNode struct {
 	// Computed fields
 	Depth       int
 	TotalLeaves int
+}
+
+// ArgInfo describes a positional argument slot parsed from cmd.Use or ValidArgs.
+type ArgInfo struct {
+	Name        string   // Display name without surrounding brackets (e.g. "key", "files")
+	Raw         string   // Original token from cmd.Use (e.g. "[key]", "<files...>")
+	Required    bool     // True when declared as required (e.g. <arg>)
+	Variadic    bool     // True when declared variadic (e.g. <files...>, [args...])
+	ValidValues []string // Static allowed values from cmd.ValidArgs
 }
 
 // FlagInfo is a snapshot of a pflag.Flag, decoupled from the live flag set.
@@ -56,8 +73,13 @@ type FlagInfo struct {
 	Inherited   bool
 	NoOptDefVal string
 
-	// Enum support: if the flag has registered completion with fixed values.
+	// Enum support: if the flag has registered static completion values.
 	ValidValues []string
+
+	// Dynamic completion callback captured lazily from Cobra's
+	// RegisterFlagCompletionFunc. Never invoked during BuildTree; called
+	// asynchronously on demand when the user edits the flag.
+	CompletionFunc func(toComplete string) []string
 }
 
 // IsLeaf returns true if the node has no visible children.
@@ -89,7 +111,11 @@ func (n *CommandNode) AllFlags() []FlagInfo {
 		if f.Hidden {
 			continue
 		}
-		inherited = append(inherited, f)
+		if f.Required {
+			required = append(required, f)
+		} else {
+			inherited = append(inherited, f)
+		}
 	}
 	result := make([]FlagInfo, 0, len(required)+len(local)+len(inherited))
 	result = append(result, required...)
