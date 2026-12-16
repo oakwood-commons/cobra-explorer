@@ -1,12 +1,16 @@
 package flaginput_test
 
 import (
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/oakwood-commons/cobra-explorer/internal/builder"
 	"github.com/oakwood-commons/cobra-explorer/internal/flaginput"
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
 )
@@ -491,19 +495,94 @@ func TestTextRender_EditingShortBuffer(t *testing.T) {
 	fi := flaginput.New(tree.FlagInfo{Name: "name", Type: "string"}).Focus()
 	fi = typeString(fi, "hi")
 	out := fi.Render(true, true, 80)
-	// Cursor marker should be visible in the edit buffer.
-	assert.Contains(t, out, "|")
 	assert.Contains(t, out, "hi")
+	assert.LessOrEqual(t, lipgloss.Width(out), 80)
 }
 
 func TestTextRender_EditingLongBufferScrolls(t *testing.T) {
 	fi := flaginput.New(tree.FlagInfo{Name: "name", Type: "string"}).Focus()
 	fi = typeString(fi, "abcdefghijklmnopqrstuvwxyz0123456789")
-	// A width that shows the edit buffer but is narrow enough to force the
-	// horizontal scrolling window with an overflow indicator.
+	// A width that shows the edit buffer but is narrow enough to force
+	// horizontal scrolling to keep the tail and cursor visible.
 	out := fi.Render(true, true, 60)
-	assert.Contains(t, out, "|")
-	assert.Contains(t, out, "<") // left overflow indicator when cursor at end
+	assert.Contains(t, out, "0123456789", "scrolled view should keep the cursor tail visible")
+	assert.LessOrEqual(t, lipgloss.Width(out), 60)
+}
+
+func TestTextInput_MultiByteUTF8AndEmoji(t *testing.T) {
+	fi := flaginput.New(tree.FlagInfo{Name: "msg", Type: "string"}).Focus()
+	fi = typeString(fi, "café日本語🚀")
+	fi = fi.HandleKey(key("left"))
+	fi = fi.HandleKey(key("X"))
+	fi = fi.HandleKey(key("backspace"))
+	out := fi.Render(true, true, 40)
+	assert.True(t, utf8.ValidString(out), "rendered output must remain valid UTF-8")
+	assert.LessOrEqual(t, lipgloss.Width(out), 40)
+	fi = fi.Blur()
+	assert.Equal(t, "café日本語🚀", fi.Value())
+}
+
+func TestTextInput_SuggestionsAcceptAndCycle(t *testing.T) {
+	fi := flaginput.New(tree.FlagInfo{Name: "env", Type: "string"})
+	sug, ok := fi.(flaginput.Suggester)
+	require.True(t, ok, "TextInput should implement Suggester")
+	sug.SetSuggestions([]string{"production", "preview", "staging"})
+
+	fi = fi.Focus()
+	fi = typeString(fi, "pr")
+	// Down cycles to next matching suggestion ("preview"), Right at end accepts it.
+	fi = fi.HandleKey(key("down"))
+	fi = fi.HandleKey(key("right"))
+	fi = fi.Blur()
+	assert.Equal(t, "preview", fi.Value())
+
+	// Right in the middle of text moves cursor instead of accepting suggestion.
+	fi = fi.SetValue("").Focus()
+	fi = typeString(fi, "pr")
+	fi = fi.HandleKey(key("left"))
+	fi = fi.HandleKey(key("right"))
+	// Narrow width with active ghost suggestion stays within maxWidth.
+	out := fi.Render(true, true, 36)
+	assert.LessOrEqual(t, lipgloss.Width(out), 36)
+	fi = fi.Blur()
+	assert.Equal(t, "pr", fi.Value())
+}
+
+func TestTextInput_HandlePaste(t *testing.T) {
+	fi := flaginput.New(tree.FlagInfo{Name: "msg", Type: "string"}).Focus()
+	ph, ok := fi.(flaginput.PasteHandler)
+	require.True(t, ok)
+	fi = ph.HandlePaste(tea.PasteMsg{Content: "pasted-value"})
+	fi = fi.Blur()
+	assert.Equal(t, "pasted-value", fi.Value())
+}
+
+func TestNew_TypedFlagWithValidValuesGetsChoice(t *testing.T) {
+	fi := flaginput.New(tree.FlagInfo{Name: "level", Type: "int", ValidValues: []string{"1", "2", "3"}})
+	fi = fi.HandleKey(key("down"))
+	assert.Equal(t, "1", fi.Value())
+}
+
+func TestNew_SliceAndCountKeepDedicatedWidgetsDespiteValidValues(t *testing.T) {
+	sliceFI := flaginput.New(tree.FlagInfo{Name: "tags", Type: "stringSlice", ValidValues: []string{"a", "b"}}).Focus()
+	sliceFI = typeString(sliceFI, "x")
+	sliceFI = sliceFI.HandleKey(key(","))
+	sliceFI = typeString(sliceFI, "y")
+	sliceFI = sliceFI.Blur()
+	assert.Equal(t, "x,y", sliceFI.Value(), "stringSlice must keep SliceInput multi-value editing")
+
+	countFI := flaginput.New(tree.FlagInfo{Name: "verbose", Type: "count", ValidValues: []string{"1", "2"}})
+	countFI = countFI.HandleKey(key("+"))
+	assert.Equal(t, "1", countFI.Value(), "count must keep Stepper widget")
+}
+
+func TestChoice_ClearSelection(t *testing.T) {
+	fi := flaginput.New(tree.FlagInfo{Name: "level", Type: "string", ValidValues: []string{"low", "high"}})
+	fi = fi.HandleKey(key("down"))
+	require.Equal(t, "low", fi.Value())
+
+	fi = fi.HandleKey(key("backspace"))
+	assert.Equal(t, "", fi.Value())
 }
 
 func TestChoiceRender_EditingShowsCaret(t *testing.T) {
@@ -522,6 +601,46 @@ func TestChoiceRender_DefaultAndEmpty(t *testing.T) {
 	assert.Contains(t, empty.Render(false, false, 80), "[")
 }
 
+func TestSlice_StringArrayPreservesCommasAndDefaultShown(t *testing.T) {
+	fi := flaginput.New(tree.FlagInfo{Name: "header", Type: "stringArray", DefValue: "[default]"})
+	// Default value is rendered when unset.
+	assert.Contains(t, fi.Render(false, false, 80), "[default]")
+
+	fi = fi.Focus()
+	fi = typeString(fi, "a,b")
+	fi = fi.HandleKey(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModAlt})
+	fi = typeString(fi, "c,d")
+	fi = fi.HandleKey(tea.KeyPressMsg{Code: 'n', Mod: tea.ModCtrl})
+	fi = typeString(fi, "e,f")
+	fi = fi.Blur()
+	assert.Equal(t, "a,b"+builder.StringArraySep+"c,d"+builder.StringArraySep+"e,f", fi.Value())
+	// Rendered stringArray separates items with " | " so internal commas stay visually distinct.
+	assert.Contains(t, fi.Render(false, false, 80), "[a,b | c,d | e,f]")
+}
+
+func TestSliceRender_EditingKeepsActiveBufferVisible(t *testing.T) {
+	fi := flaginput.New(tree.FlagInfo{Name: "tags", Type: "stringSlice"}).Focus()
+	for _, item := range []string{"alpha-one", "beta-two", "gamma-three", "delta-four"} {
+		fi = typeString(fi, item)
+		fi = fi.HandleKey(key(","))
+	}
+	fi = typeString(fi, "tail")
+	out := fi.Render(true, true, 50)
+	assert.Contains(t, out, "tail", "active editing buffer must remain visible on the right")
+	assert.Contains(t, out, "<", "overflowed earlier items should show left-clip marker")
+	assert.LessOrEqual(t, lipgloss.Width(out), 50)
+}
+
+func TestStepper_EditingIndicator(t *testing.T) {
+	fi := flaginput.New(tree.FlagInfo{Name: "verbose", Type: "count"})
+	assert.False(t, fi.IsFocused())
+	fi = fi.Focus()
+	assert.True(t, fi.IsFocused())
+	assert.Contains(t, fi.Render(true, true, 80), "[> 0 +/- <]")
+	fi = fi.Blur()
+	assert.False(t, fi.IsFocused())
+}
+
 func TestSliceRender_EditingShowsBuffer(t *testing.T) {
 	fi := flaginput.New(tree.FlagInfo{Name: "tags", Type: "stringSlice"}).Focus()
 	fi = typeString(fi, "a")
@@ -530,7 +649,8 @@ func TestSliceRender_EditingShowsBuffer(t *testing.T) {
 	out := fi.Render(true, true, 80)
 	assert.Contains(t, out, "a")
 	assert.Contains(t, out, "bee")
-	assert.Contains(t, out, "|")
+	assert.LessOrEqual(t, lipgloss.Width(out), 80)
+	assert.True(t, strings.Contains(out, "[a, "))
 }
 
 func TestSliceRender_Empty(t *testing.T) {

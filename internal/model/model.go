@@ -8,6 +8,7 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/spf13/cobra"
 
@@ -33,6 +34,25 @@ type ExitCommandMsg struct {
 	Command string
 }
 
+// flagSuggestionsMsg delivers asynchronously computed Cobra completion
+// suggestions for a flag currently being edited.
+type flagSuggestionsMsg struct {
+	nodeKey     string
+	flagName    string
+	suggestions []string
+}
+
+// commandDraft preserves a command's entered flags and positional arguments
+// across tree navigation within the same TUI session.
+type commandDraft struct {
+	built      *builder.BuiltCommand
+	argSpecs   []tree.ArgInfo
+	argInputs  []flaginput.FlagInput
+	argValues  []string
+	argsErr    error
+	flagInputs []flaginput.FlagInput
+}
+
 // Model is the top-level Bubble Tea model.
 type Model struct {
 	treeRoot *tree.CommandNode
@@ -43,18 +63,25 @@ type Model struct {
 	theme    theme.Theme
 
 	// Current command state.
-	built       *builder.BuiltCommand
-	argSpecs    []tree.ArgInfo
-	argInputs   []flaginput.FlagInput
-	argValues   []string
-	argsErr     error // cached BuiltCommand.ArgsError() so View() does not re-invoke cmd.Args per frame
-	flagInputs  []flaginput.FlagInput
-	flagCursor  int
-	flagScroll  int
-	cmdScroll   int
-	editing     bool
-	editErr     string
-	descContent string
+	built         *builder.BuiltCommand
+	argSpecs      []tree.ArgInfo
+	argInputs     []flaginput.FlagInput
+	argValues     []string
+	argsErr       error // cached BuiltCommand.ArgsError() so View() does not re-invoke cmd.Args per frame
+	flagInputs    []flaginput.FlagInput
+	flagCursor    int
+	flagScroll    int
+	cmdScroll     int
+	editing       bool
+	editErr       string
+	descContent   string
+	descLineCount int    // wrapped line count of command descContent (independent of flag detail viewport)
+	descSubject   string // tracks displayed viewport subject to reset scroll only on subject switch
+
+	// Session caches.
+	drafts            map[string]commandDraft
+	suggestionCache   map[string][]string
+	suggestionPending map[string]bool
 
 	// Focus.
 	zone  int
@@ -101,15 +128,18 @@ func New(root *cobra.Command, opts Options) Model {
 	}
 
 	m := Model{
-		treeRoot:   treeRoot,
-		treeM:      tree.NewModel(treeRoot, th),
-		descVP:     viewport.New(viewport.WithWidth(80), viewport.WithHeight(10)),
-		clip:       clipboard.New(),
-		theme:      th,
-		binaryName: binaryName,
-		showHidden: opts.ShowHidden,
-		zone:       ZoneTree,
-		zones:      []int{ZoneTree, ZoneCommand},
+		treeRoot:          treeRoot,
+		treeM:             tree.NewModel(treeRoot, th).SetFocused(true),
+		descVP:            viewport.New(viewport.WithWidth(80), viewport.WithHeight(10)),
+		clip:              clipboard.New(),
+		theme:             th,
+		binaryName:        binaryName,
+		showHidden:        opts.ShowHidden,
+		zone:              ZoneTree,
+		zones:             []int{ZoneTree, ZoneCommand},
+		drafts:            make(map[string]commandDraft),
+		suggestionCache:   make(map[string][]string),
+		suggestionPending: make(map[string]bool),
 	}
 	m.descVP.Style = m.theme.Body
 	m.selectNode(treeRoot)
@@ -159,6 +189,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleCmd(msg)
 		}
 
+	case tea.PasteMsg:
+		if m.editing && m.totalInputs() > 0 {
+			fi, _ := m.inputAt(m.flagCursor)
+			if ph, ok := fi.(flaginput.PasteHandler); ok {
+				fi = ph.HandlePaste(msg)
+				m.setInputAt(m.flagCursor, fi)
+				m.refreshEditErr(fi)
+			}
+		}
+		return m, nil
+
+	case flagSuggestionsMsg:
+		cacheKey := suggestionCacheKey(msg.nodeKey, msg.flagName)
+		delete(m.suggestionPending, cacheKey)
+		m.suggestionCache[cacheKey] = msg.suggestions
+		if m.editing && m.built != nil && m.built.Node.CommandString() == msg.nodeKey && m.totalInputs() > 0 {
+			fi, argIdx := m.inputAt(m.flagCursor)
+			if argIdx < 0 && fi.Flag().Name == msg.flagName {
+				if sug, ok := fi.(flaginput.Suggester); ok {
+					sug.SetSuggestions(msg.suggestions)
+				}
+			}
+		}
+		return m, nil
+
 	case tree.CommandHighlightedMsg:
 		m.selectNode(msg.Node)
 		return m, nil
@@ -166,9 +221,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tree.CommandSelectedMsg:
 		m.selectNode(msg.Node)
 		if m.totalInputs() > 0 {
-			m.zone = ZoneFlags
+			m.setZone(ZoneFlags)
 		} else {
-			m.zone = ZoneCommand
+			m.setZone(ZoneCommand)
 		}
 		return m, nil
 
@@ -211,27 +266,85 @@ func (m Model) handleFlags(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.flagCursor < total-1 {
 			m.flagCursor++
 			m.scrollFlags()
+			m.syncDescViewport()
 		}
 	case "k", "up":
 		if m.flagCursor > 0 {
 			m.flagCursor--
 			m.scrollFlags()
+			m.syncDescViewport()
 		}
+	case "pgdown", "ctrl+d":
+		m.descVP.HalfPageDown()
+	case "pgup", "ctrl+u":
+		m.descVP.HalfPageUp()
 	case "enter":
 		fi, argIdx := m.inputAt(m.flagCursor)
 		if argIdx < 0 && fi.Flag().Type == "bool" {
 			m.toggleBool(m.flagCursor - len(m.argInputs))
-		} else {
-			m.editing = true
-			m.setInputAt(m.flagCursor, fi.Focus())
+			return m, nil
 		}
+		m.editing = true
+		fi = fi.Focus()
+		m.setInputAt(m.flagCursor, fi)
+		return m, m.maybeLoadSuggestions(fi, argIdx)
 	case "space":
 		fi, argIdx := m.inputAt(m.flagCursor)
 		if argIdx < 0 && fi.Flag().Type == "bool" {
 			m.toggleBool(m.flagCursor - len(m.argInputs))
 		}
+	case "+", "-":
+		fi, argIdx := m.inputAt(m.flagCursor)
+		if argIdx < 0 && fi.Flag().Type == "count" {
+			fi = fi.HandleKey(msg)
+			m.setInputAt(m.flagCursor, fi)
+			if fi.Value() == "" {
+				m.built.UnsetFlag(fi.Flag().Name)
+			} else {
+				m.built.SetFlag(fi.Flag().Name, fi.Value())
+			}
+		}
 	}
 	return m, nil
+}
+
+func suggestionCacheKey(nodeKey, flagName string) string {
+	return nodeKey + "\x00" + flagName
+}
+
+func (m *Model) maybeLoadSuggestions(fi flaginput.FlagInput, argIdx int) tea.Cmd {
+	if argIdx >= 0 || m.built == nil {
+		return nil
+	}
+	f := fi.Flag()
+	if f.CompletionFunc == nil {
+		return nil
+	}
+	sug, ok := fi.(flaginput.Suggester)
+	if !ok {
+		return nil
+	}
+	nodeKey := m.built.Node.CommandString()
+	cacheKey := suggestionCacheKey(nodeKey, f.Name)
+	if cached, found := m.suggestionCache[cacheKey]; found {
+		sug.SetSuggestions(cached)
+		return nil
+	}
+	// Avoid launching duplicate concurrent calls if the user leaves and
+	// re-enters edit mode while a previous callback is still in flight.
+	if m.suggestionPending[cacheKey] {
+		return nil
+	}
+	m.suggestionPending[cacheKey] = true
+	fn := f.CompletionFunc
+	flagName := f.Name
+	return func() tea.Msg {
+		return flagSuggestionsMsg{
+			nodeKey:     nodeKey,
+			flagName:    flagName,
+			suggestions: fn(""),
+		}
+	}
 }
 
 func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -240,6 +353,7 @@ func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "enter", "tab":
 		if err := fi.Validate(); err != nil {
 			m.editErr = err.Error()
+			m.syncDescViewport()
 			return m, nil
 		}
 		fi = fi.Blur()
@@ -255,6 +369,7 @@ func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.editing = false
 		m.editErr = ""
+		m.syncDescViewport()
 	case "esc":
 		oldVal := ""
 		if argIdx >= 0 {
@@ -265,21 +380,28 @@ func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.setInputAt(m.flagCursor, fi.Blur().SetValue(oldVal))
 		m.editing = false
 		m.editErr = ""
+		m.syncDescViewport()
 	default:
 		fi = fi.HandleKey(msg)
 		m.setInputAt(m.flagCursor, fi)
-		// Once a validation error is showing, keep it synced to the live
-		// buffer so non-editing keys (arrows) don't hide it and fixing the
-		// input clears it immediately.
-		if m.editErr != "" {
-			if err := fi.Validate(); err != nil {
-				m.editErr = err.Error()
-			} else {
-				m.editErr = ""
-			}
-		}
+		m.refreshEditErr(fi)
 	}
 	return m, nil
+}
+
+func (m *Model) refreshEditErr(fi flaginput.FlagInput) {
+	// Once a validation error is showing, keep it synced to the live buffer
+	// so non-editing keys (arrows) don't hide it and fixing the input clears
+	// it immediately.
+	if m.editErr == "" {
+		return
+	}
+	if err := fi.Validate(); err != nil {
+		m.editErr = err.Error()
+	} else {
+		m.editErr = ""
+	}
+	m.syncDescViewport()
 }
 
 func (m Model) handleCmd(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -326,7 +448,7 @@ func (m Model) cmdMaxScroll() int {
 		return 0
 	}
 	plain, _ := m.builtCmdParts()
-	maxScroll := len([]rune(plain)) - (m.cmdBarAvail() - m.copiedBadgeWidth())
+	maxScroll := lipgloss.Width(plain) - (m.cmdBarAvail() - m.copiedBadgeWidth())
 	if maxScroll < 0 {
 		maxScroll = 0
 	}
@@ -346,16 +468,45 @@ func (m *Model) clampCmdScroll() {
 
 // --- State management ---
 
-// selectNode updates all state for a newly highlighted/selected node.
+// selectNode updates all state for a newly highlighted/selected node,
+// saving and restoring per-command drafts across tree navigation.
 func (m *Model) selectNode(node *tree.CommandNode) {
+	// Save the outgoing command's draft only when the user actually entered
+	// flag or argument values; remove any stale draft if cleared back to empty.
+	if m.built != nil {
+		outKey := m.built.Node.CommandString()
+		if len(m.built.FlagValues) > 0 || len(m.built.Args) > 0 {
+			m.drafts[outKey] = commandDraft{
+				built:      m.built,
+				argSpecs:   m.argSpecs,
+				argInputs:  m.argInputs,
+				argValues:  append([]string(nil), m.argValues...),
+				argsErr:    m.argsErr,
+				flagInputs: m.flagInputs,
+			}
+		} else {
+			delete(m.drafts, outKey)
+		}
+	}
+
 	m.descContent = m.buildDescription(node)
 	if node.Runnable {
-		m.built = builder.NewBuiltCommand(node)
-		m.argSpecs = buildArgSpecs(node)
-		m.argInputs = createArgInputs(m.argSpecs)
-		m.argValues = make([]string, len(m.argSpecs))
-		m.argsErr = m.built.ArgsError()
-		m.flagInputs = createFlagInputs(node)
+		key := node.CommandString()
+		if draft, ok := m.drafts[key]; ok && draft.built.Node == node {
+			m.built = draft.built
+			m.argSpecs = draft.argSpecs
+			m.argInputs = draft.argInputs
+			m.argValues = append([]string(nil), draft.argValues...)
+			m.argsErr = draft.argsErr
+			m.flagInputs = draft.flagInputs
+		} else {
+			m.built = builder.NewBuiltCommand(node)
+			m.argSpecs = buildArgSpecs(node)
+			m.argInputs = createArgInputs(m.argSpecs)
+			m.argValues = make([]string, len(m.argSpecs))
+			m.argsErr = m.built.ArgsError()
+			m.flagInputs = createFlagInputs(node)
+		}
 	} else {
 		m.built = nil
 		m.argSpecs = nil
@@ -376,22 +527,22 @@ func (m *Model) selectNode(node *tree.CommandNode) {
 	}
 	m.recomputeZones()
 	if !m.zoneActive(m.zone) {
-		m.zone = ZoneTree
+		m.setZone(ZoneTree)
+	} else {
+		m.syncDescViewport()
 	}
 }
 
 // reflow recalculates layout and syncs all child sizes.
 // This is the ONLY place layout and child dimensions are set.
 func (m *Model) reflow() {
-	// 1. Compute viewport width (horizontal layout is content-independent).
-	treeOuterW := int(float64(m.width) * layout.TreeWidthPct)
-	rightOuterW := m.width - treeOuterW
-	rightInnerW := rightOuterW - layout.BorderSize
-	if rightInnerW < 1 {
-		rightInnerW = 1
-	}
+	// 1. Compute layout width first using CalculateFit so narrow terminals
+	// (between HardMinTermW and MinTermW) never soft-wrap panel borders.
+	initial := layout.CalculateFit(m.width, m.height, layout.ContentHints{
+		FlagContentRows: m.totalInputs(),
+	})
 	// Viewport gets the full inner width minus 1 col for scrollbar.
-	vpW := rightInnerW - 1
+	vpW := initial.DescInnerW - 1
 	if vpW < 1 {
 		vpW = 1
 	}
@@ -401,13 +552,14 @@ func (m *Model) reflow() {
 	// unwrapped lines), so wrap on word boundaries before handing it the text.
 	m.descVP.SetWidth(vpW)
 	m.descVP.SetContent(lipgloss.Wrap(m.descContent, vpW, ""))
+	m.descLineCount = m.descVP.TotalLineCount()
 
-	// 3. Compute layout with actual wrapped line count.
+	// 3. Compute final layout with actual wrapped line count.
 	hints := layout.ContentHints{
-		DescContentRows: m.descVP.TotalLineCount(),
+		DescContentRows: m.descLineCount,
 		FlagContentRows: m.totalInputs(),
 	}
-	m.ly = layout.Calculate(m.width, m.height, hints)
+	m.ly = layout.CalculateFit(m.width, m.height, hints)
 
 	// 4. Sync child component sizes from layout.
 	// Tree content area = innerH - 1 title row. Reserve 1 col for scrollbar.
@@ -418,14 +570,21 @@ func (m *Model) reflow() {
 	m.treeM = m.treeM.SetSize(treeContentW, layout.ContentRows(m.ly.TreeInnerH))
 	// Viewport height = desc content rows (innerH - 1 title row).
 	m.descVP.SetHeight(layout.ContentRows(m.ly.DescInnerH))
-	m.descVP.GotoTop()
+	m.descSubject = ""
+	m.syncDescViewport()
 }
 
 // --- Zone management ---
 
+func (m *Model) setZone(z int) {
+	m.zone = z
+	m.treeM = m.treeM.SetFocused(m.zone == ZoneTree)
+	m.syncDescViewport()
+}
+
 func (m *Model) recomputeZones() {
 	m.zones = []int{ZoneTree}
-	if m.descVP.TotalLineCount() > m.descVP.Height() {
+	if m.descLineCount > m.descVP.Height() {
 		m.zones = append(m.zones, ZoneDesc)
 	}
 	if m.totalInputs() > 0 {
@@ -439,7 +598,41 @@ func (m *Model) recomputeZones() {
 func (m *Model) cycleZone(dir int) {
 	idx := m.zoneIndex()
 	idx = (idx + dir + len(m.zones)) % len(m.zones)
-	m.zone = m.zones[idx]
+	m.setZone(m.zones[idx])
+}
+
+// syncDescViewport loads either the active command description or the focused
+// flag/argument details into descVP so both share word wrapping and scrolling.
+func (m *Model) syncDescViewport() {
+	vpW := m.ly.DescInnerW - 1
+	if vpW < 1 {
+		vpW = m.descVP.Width()
+	}
+	if vpW < 1 {
+		vpW = 80
+	}
+
+	content := m.descContent
+	subject := "cmd:"
+	if c := m.treeM.Cursor(); c != nil {
+		subject += c.CommandString()
+	}
+	if flagContent := m.descBodyContent(); flagContent != "" {
+		content = flagContent
+		fi, argIdx := m.inputAt(m.flagCursor)
+		if argIdx >= 0 {
+			subject = fmt.Sprintf("arg:%s:%d", subject, argIdx)
+		} else {
+			subject = fmt.Sprintf("flag:%s:%s", subject, fi.Flag().Name)
+		}
+	}
+
+	m.descVP.SetWidth(vpW)
+	m.descVP.SetContent(lipgloss.Wrap(content, vpW, ""))
+	if subject != m.descSubject {
+		m.descVP.GotoTop()
+		m.descSubject = subject
+	}
 }
 
 func (m Model) zoneIndex() int {
@@ -545,6 +738,16 @@ func (m Model) View() tea.View {
 	if !m.ready {
 		return newAltView("Initializing...")
 	}
+	if m.width < layout.HardMinTermW || m.height < layout.HardMinTermH {
+		msg := fmt.Sprintf("Terminal too small (min %dx%d)", layout.HardMinTermW, layout.HardMinTermH)
+		if m.width > 0 {
+			msg = ansi.Truncate(msg, m.width, "")
+		}
+		placed := lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center,
+			m.theme.Warning.Render(msg),
+			lipgloss.WithWhitespaceStyle(lipgloss.NewStyle().Background(m.theme.BackgroundColor())))
+		return newAltView(placed)
+	}
 
 	header := m.headerBar()
 
@@ -570,27 +773,49 @@ func (m Model) View() tea.View {
 }
 
 func (m Model) footerBar() string {
+	var text string
+	style := m.theme.Dim
 	if m.zone == ZoneFlags && m.editing && m.editErr != "" {
-		return m.theme.Error.Width(m.width).MaxHeight(1).Render("  " + m.editErr + "  (fix or Esc: cancel)")
+		text = "  " + m.editErr + "  (fix or Esc: cancel)"
+		style = m.theme.Error
+	} else {
+		text = "  " + m.footerHints()
 	}
-	return m.theme.Dim.Width(m.width).Render("  " + m.footerHints())
+	if m.width > 0 {
+		text = ansi.Truncate(text, m.width, "")
+	}
+	return style.Width(m.width).Render(text)
 }
 
 // headerBar renders the title pill filled to the full terminal width so the
 // theme background covers the whole header row.
 func (m Model) headerBar() string {
 	pill := m.theme.Title.Render(" " + m.binaryName + " explore ")
+	if m.width > 0 && lipgloss.Width(pill) > m.width {
+		pill = ansi.Truncate(pill, m.width, "")
+	}
 	return lipgloss.PlaceHorizontal(m.width, lipgloss.Left, pill,
 		lipgloss.WithWhitespaceStyle(lipgloss.NewStyle().Background(m.theme.BackgroundColor())))
 }
 
 // borderedPanel sizes content to exact inner dimensions, then wraps in a border.
-// lipgloss.Place pads but does NOT truncate, so we truncate to exactly h lines.
+// lipgloss.Place pads but does NOT truncate, so we clip both width and height.
 func (m Model) borderedPanel(focused bool, w, h int, content string) string {
-	placed := lipgloss.Place(w, h, lipgloss.Left, lipgloss.Top, content,
+	rawLines := strings.Split(content, "\n")
+	if len(rawLines) > h {
+		rawLines = rawLines[:h]
+	}
+	for i, line := range rawLines {
+		if w > 0 && lipgloss.Width(line) > w {
+			rawLines[i] = ansi.Truncate(line, w, "")
+		}
+	}
+	clipped := strings.Join(rawLines, "\n")
+
+	placed := lipgloss.Place(w, h, lipgloss.Left, lipgloss.Top, clipped,
 		lipgloss.WithWhitespaceStyle(lipgloss.NewStyle().Background(m.theme.BackgroundColor())))
 
-	// Truncate to exactly h lines (Place doesn't clip overflow).
+	// Guard against any extra lines from Place.
 	lines := strings.Split(placed, "\n")
 	if len(lines) > h {
 		lines = lines[:h]
@@ -667,6 +892,9 @@ func (m Model) buildFlagDetail(f tree.FlagInfo) string {
 		sb.WriteString(f.Usage + "\n\n")
 	}
 	sb.WriteString("Type: " + f.Type + "\n")
+	if f.Type == "stringArray" {
+		sb.WriteString("Multi-value: Alt+Enter or Ctrl+N adds another entry (commas stay literal)\n")
+	}
 	if f.DefValue != "" && f.DefValue != "0" && f.DefValue != "false" && f.DefValue != "[]" {
 		sb.WriteString("Default: " + f.DefValue + "\n")
 	}
@@ -724,12 +952,6 @@ func (m Model) treeBody() string {
 }
 
 func (m Model) descBody() string {
-	// Show flag details directly when flags zone is focused. Wrap to the panel
-	// inner width so a long flag usage line can't overflow the panel and blow
-	// up the surrounding layout (borderedPanel clips the height afterwards).
-	if flagContent := m.descBodyContent(); flagContent != "" {
-		return m.theme.Body.Width(m.ly.DescInnerW).Render(flagContent)
-	}
 	content := m.descVP.View()
 	if m.descVP.TotalLineCount() > m.descVP.Height() {
 		bar := scrollbar.Render(m.descVP.Height(), m.descVP.TotalLineCount(), m.descVP.YOffset(),
@@ -812,7 +1034,7 @@ func (m Model) cmdBarContent() string {
 	}
 
 	var body string
-	if len([]rune(plain)) <= avail {
+	if lipgloss.Width(plain) <= avail {
 		// Everything fits: render the fully styled version unchanged.
 		body = styled
 	} else {
@@ -857,19 +1079,19 @@ func (m Model) builtCmdParts() (plain, styled string) {
 }
 
 // windowText returns a horizontally scrolled slice of s that fits within width
-// columns, adding "<"/">" overflow markers when content extends beyond the
-// visible window. scroll is the number of columns hidden on the left.
+// display columns (grapheme- and wide-character-safe), adding "<"/">" overflow
+// markers when content extends beyond the visible window. scroll is the number
+// of display columns hidden on the left.
 func windowText(s string, scroll, width int) string {
-	runes := []rune(s)
-	n := len(runes)
-	if n <= width {
+	totalW := lipgloss.Width(s)
+	if totalW <= width {
 		return s
 	}
 	if width < 3 {
 		width = 3
 	}
 
-	maxScroll := n - width
+	maxScroll := totalW - width
 	if scroll < 0 {
 		scroll = 0
 	}
@@ -880,24 +1102,40 @@ func windowText(s string, scroll, width int) string {
 	start := scroll
 	end := start + width
 	leftMark := start > 0
-	rightMark := end < n
+	rightMark := end < totalW
 
 	// Reserve a column for each marker so the total width stays constant.
+	maxSegW := width
 	if leftMark {
 		start++
+		maxSegW--
 	}
 	if rightMark {
 		end--
+		maxSegW--
 	}
 	if start > end {
 		start = end
+	}
+
+	seg := ansi.Cut(s, start, end)
+	// When start or end falls inside a 2-cell wide grapheme (CJK/emoji),
+	// ansi.Cut includes the whole glyph. Trim inward so markers + seg never
+	// exceed width display columns.
+	for lipgloss.Width(seg) > maxSegW && start < end {
+		if leftMark && !rightMark {
+			start++
+		} else {
+			end--
+		}
+		seg = ansi.Cut(s, start, end)
 	}
 
 	var b strings.Builder
 	if leftMark {
 		b.WriteString("<")
 	}
-	b.WriteString(string(runes[start:end]))
+	b.WriteString(seg)
 	if rightMark {
 		b.WriteString(">")
 	}
@@ -917,7 +1155,7 @@ func (m Model) footerHints() string {
 	case ZoneFlags:
 		return common + "  │  ↑/↓: navigate  Enter: edit  Space: toggle bool  │  q: quit"
 	case ZoneCommand:
-		return common + "  │  Enter: paste to terminal  c: copy  ←/→: scroll  │  q: quit"
+		return common + "  │  c: copy  Enter: paste  ←/→: scroll  │  q: quit"
 	}
 	return common + "  │  q: quit"
 }

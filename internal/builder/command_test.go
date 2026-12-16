@@ -134,10 +134,36 @@ func TestBuiltCommand_ToArgs_EmptyFlagSkipped(t *testing.T) {
 }
 
 func TestBuiltCommand_ToArgs_SliceSkipsEmptyElements(t *testing.T) {
-	node := leafNode(tree.FlagInfo{Name: "tags", Type: "stringArray"})
+	node := leafNode(tree.FlagInfo{Name: "tags", Type: "stringSlice"})
 	bc := builder.NewBuiltCommand(node)
 	bc.SetFlag("tags", "a,,  ,b")
 	assert.Equal(t, []string{"run", "deploy", "--tags", "a", "--tags", "b"}, bc.ToArgs())
+}
+
+func TestBuiltCommand_ToArgs_StringArrayPreservesCommas(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	cmd := &cobra.Command{
+		Use:  "req",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	cmd.Flags().StringArrayP("header", "H", nil, "HTTP headers")
+	root.AddCommand(cmd)
+
+	node := tree.BuildTree(root, tree.BuildOptions{}).Children[0]
+	bc := builder.NewBuiltCommand(node)
+	bc.SetFlag("header", "Accept: text/html, application/json"+builder.StringArraySep+"X-Tag: a,b")
+
+	args := bc.ToArgs()
+	assert.Equal(t, []string{
+		"req",
+		"-H", "Accept: text/html, application/json",
+		"-H", "X-Tag: a,b",
+	}, args)
+
+	require.NoError(t, cmd.ParseFlags(args[1:]))
+	got, err := cmd.Flags().GetStringArray("header")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Accept: text/html, application/json", "X-Tag: a,b"}, got)
 }
 
 func TestBuiltCommand_ToArgs_PositionalArgs(t *testing.T) {

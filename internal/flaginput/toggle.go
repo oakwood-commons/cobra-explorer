@@ -1,8 +1,6 @@
 package flaginput
 
 import (
-	"fmt"
-
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
@@ -62,12 +60,7 @@ func (t *Toggle) Validate() error { return nil }
 func (t *Toggle) Render(isCursor, _ bool, maxWidth int) string {
 	f := t.flag
 
-	var label string
-	if f.Shorthand != "" {
-		label = fmt.Sprintf("-%s, --%-16s", f.Shorthand, f.Name)
-	} else {
-		label = fmt.Sprintf("    --%-16s", f.Name)
-	}
+	label := flagLabel(f)
 
 	check := "[ ]"
 	if t.value {
@@ -82,9 +75,5 @@ func (t *Toggle) Render(isCursor, _ bool, maxWidth int) string {
 		line = "  " + line
 	}
 
-	if maxWidth > 0 && len(line) > maxWidth {
-		line = line[:maxWidth-3] + "..."
-	}
-
-	return line
+	return truncateLine(line, maxWidth)
 }

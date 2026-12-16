@@ -67,6 +67,8 @@ func (c *Choice) HandleKey(msg tea.KeyPressMsg) FlagInput {
 		} else if c.selected < 0 && len(c.options) > 0 {
 			c.selected = 0
 		}
+	case "backspace", "delete", "ctrl+u":
+		c.selected = -1
 	}
 	return c
 }
@@ -104,9 +106,5 @@ func (c *Choice) Render(isCursor, isEditing bool, maxWidth int) string {
 		line = "  " + line
 	}
 
-	if maxWidth > 0 && len(line) > maxWidth {
-		line = line[:maxWidth-3] + "..."
-	}
-
-	return line
+	return truncateLine(line, maxWidth)
 }

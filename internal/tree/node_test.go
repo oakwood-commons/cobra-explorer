@@ -384,3 +384,47 @@ func TestBuildTree_PositionalArgs(t *testing.T) {
 		assert.True(t, called)
 	})
 }
+
+func TestBuildTree_LazyFlagCompletionFunc(t *testing.T) {
+	called := 0
+	root := &cobra.Command{Use: "mycli"}
+	cmd := &cobra.Command{
+		Use:  "export",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	cmd.Flags().String("format", "", "output format")
+	require.NoError(t, cmd.RegisterFlagCompletionFunc("format",
+		func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
+			called++
+			return []string{"json\tJSON", "yaml\tYAML", "json\tdup"}, cobra.ShellCompDirectiveNoFileComp
+		}))
+	cmd.Flags().String("file", "", "file path")
+	require.NoError(t, cmd.RegisterFlagCompletionFunc("file",
+		func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
+			return []string{"yaml"}, cobra.ShellCompDirectiveFilterFileExt
+		}))
+	cmd.Flags().String("panicky", "", "panics")
+	require.NoError(t, cmd.RegisterFlagCompletionFunc("panicky",
+		func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
+			panic("boom")
+		}))
+	root.AddCommand(cmd)
+
+	node := tree.BuildTree(root, tree.BuildOptions{})
+	assert.Equal(t, 0, called, "BuildTree must never invoke RegisterFlagCompletionFunc eagerly")
+
+	byName := make(map[string]tree.FlagInfo)
+	for _, f := range node.Children[0].Flags {
+		byName[f.Name] = f
+	}
+	require.NotNil(t, byName["format"].CompletionFunc)
+	assert.Empty(t, byName["format"].ValidValues, "dynamic completions must not lock flag into Choice")
+	assert.Equal(t, []string{"json", "yaml"}, byName["format"].CompletionFunc(""))
+	assert.Equal(t, 1, called)
+
+	require.NotNil(t, byName["file"].CompletionFunc)
+	assert.Empty(t, byName["file"].CompletionFunc(""), "FilterFileExt must be ignored")
+
+	require.NotNil(t, byName["panicky"].CompletionFunc)
+	assert.Empty(t, byName["panicky"].CompletionFunc(""), "panicking callback must recover cleanly")
+}

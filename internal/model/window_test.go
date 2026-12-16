@@ -1,6 +1,11 @@
 package model
 
-import "testing"
+import (
+	"testing"
+	"unicode/utf8"
+
+	"charm.land/lipgloss/v2"
+)
 
 func TestWindowText_FitsUnchanged(t *testing.T) {
 	if got := windowText("short", 0, 10); got != "short" {
@@ -45,5 +50,18 @@ func TestWindowText_ClampsAndShowsEnd(t *testing.T) {
 	}
 	if got[len(got)-1] != 'F' {
 		t.Fatalf("end window should reveal the last rune 'F': %q", got)
+	}
+}
+
+func TestWindowText_WideCharactersFitExactWidth(t *testing.T) {
+	s := "日本語テスト🚀🔥"
+	for _, scroll := range []int{0, 2, 6, 100} {
+		got := windowText(s, scroll, 8)
+		if !utf8.ValidString(got) {
+			t.Fatalf("scroll=%d produced invalid UTF-8: %q", scroll, got)
+		}
+		if w := lipgloss.Width(got); w > 8 {
+			t.Fatalf("scroll=%d width=%d exceeds 8: %q", scroll, w, got)
+		}
 	}
 }

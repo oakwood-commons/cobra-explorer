@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Lazy, non-blocking completion suggestions: Cobra `RegisterFlagCompletionFunc`
+  callbacks are captured without running at startup and loaded asynchronously
+  when editing a flag as inline autocomplete suggestions (`→` to accept, `↑`/`↓`
+  to cycle) without locking out free-text entry.
+- Per-command session draft retention: entered flag values and positional
+  arguments are preserved when navigating away and returning to a command in the
+  tree.
 - Positional argument inputs and validation: commands that declare placeholders
   in `cmd.Use` (e.g. `set [key] [value]`, `cp <src> <dst>`, `<files...>`),
   static `ValidArgs`, `cobra.ArbitraryArgs`, or a `cmd.Args` validator now
@@ -36,6 +43,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Migrated text and slice flag editing to `bubbles/v2/textinput` (rune-safe
+  editing, word motion, and bracketed paste) and replaced byte-sliced truncation
+  and horizontal command-bar windowing with display-width/grapheme-safe
+  `lipgloss.Width` + `ansi.Truncate`/`ansi.Cut`, fixing UTF-8/emoji/CJK
+  corruption.
+- Separated `stringArray` flags (preserving literal commas, multi-entry via
+  `Alt+Enter`/`Ctrl+N`) from comma-delimited `stringSlice` flags, displayed
+  slice default values, and left-clipped older items while editing so the cursor
+  stays visible.
+- Checked `ValidValues` before primitive type dispatch (allowing typed enums to
+  use `Choice`), allowed clearing a `Choice` with `Backspace`/`Delete`, added
+  active edit-state styling plus direct `+`/`-` stepping for `count` flags.
+- Wired `tree.Model.SetFocused` to the active zone so the focused tree cursor
+  style renders, routed flag/argument details through the scrollable viewport
+  with `PgUp`/`PgDn` scrolling and scrollbar, and constrained narrow terminals
+  cleanly (rendering a "Terminal too small" view below 30x11 instead of
+  overflowing borders).
 - Validate typed flag inputs (`int*`, `uint*`, and `float*` with exact bit-size
   bounds, plus `duration`) on commit; invalid values keep the field open and
   display an inline error instead of emitting broken commands.

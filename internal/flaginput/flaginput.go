@@ -6,9 +6,22 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
 )
+
+// Suggester is optionally implemented by inputs that support inline
+// autocomplete suggestions (such as TextInput).
+type Suggester interface {
+	SetSuggestions(suggestions []string)
+}
+
+// PasteHandler is optionally implemented by inputs that accept bracketed paste.
+type PasteHandler interface {
+	HandlePaste(msg tea.PasteMsg) FlagInput
+}
 
 // FlagInput is the interface for type-aware flag value editing.
 type FlagInput interface {
@@ -45,9 +58,20 @@ type Validator func(value string) error
 
 // New creates the appropriate FlagInput for the given flag type.
 func New(f tree.FlagInfo) FlagInput {
+	// Keep multi-value, toggle, and count flags on their dedicated widgets even
+	// if ValidValues is present so they don't lose multi-value or stepper input.
 	switch f.Type {
 	case "bool":
 		return NewToggle(f)
+	case "count":
+		return NewStepper(f)
+	case "stringSlice", "stringArray":
+		return NewSliceInput(f)
+	}
+	if len(f.ValidValues) > 0 {
+		return NewChoice(f)
+	}
+	switch f.Type {
 	case "int":
 		return NewTextInput(f, ValidateIntBitSize(strconv.IntSize))
 	case "int8":
@@ -74,14 +98,7 @@ func New(f tree.FlagInfo) FlagInput {
 		return NewTextInput(f, ValidateFloatBitSize(64))
 	case "duration":
 		return NewTextInput(f, ValidateDuration)
-	case "count":
-		return NewStepper(f)
-	case "stringSlice", "stringArray":
-		return NewSliceInput(f)
 	default:
-		if len(f.ValidValues) > 0 {
-			return NewChoice(f)
-		}
 		return NewTextInput(f, nil)
 	}
 }
@@ -98,12 +115,28 @@ func NewArg(arg tree.ArgInfo) FlagInput {
 	switch {
 	case arg.Variadic:
 		fi.Type = "stringSlice"
-		return &SliceInput{flag: fi, label: lbl}
+		s := newSliceInput(fi)
+		s.label = lbl
+		return s
 	case len(arg.ValidValues) > 0:
 		return &Choice{flag: fi, options: arg.ValidValues, selected: -1, label: lbl}
 	default:
-		return &TextInput{flag: fi, label: lbl}
+		t := newTextInput(fi, nil)
+		t.label = lbl
+		return t
 	}
+}
+
+// truncateLine truncates s to at most maxWidth display cells without splitting
+// multi-byte UTF-8 runes, wide East-Asian/emoji graphemes, or ANSI sequences.
+func truncateLine(s string, maxWidth int) string {
+	if maxWidth <= 0 || lipgloss.Width(s) <= maxWidth {
+		return s
+	}
+	if maxWidth <= 3 {
+		return ansi.Truncate(s, maxWidth, "")
+	}
+	return ansi.Truncate(s, maxWidth, "...")
 }
 
 func flagLabel(f tree.FlagInfo) string {

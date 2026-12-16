@@ -974,3 +974,205 @@ func TestModel_PositionalArgs_EmptyEarlierSlotBlocksEmit(t *testing.T) {
 	_, exitCmd := m.Update(key("enter"))
 	assert.Nil(t, exitCmd, "Enter must be blocked when an earlier positional slot is empty")
 }
+
+func TestModel_TreeFocusFollowsActiveZone(t *testing.T) {
+	m := ready(fixtureRoot(), model.Options{})
+	// Initially in ZoneTree: tree cursor renders focused style (bold + accent).
+	treeFocusedView := m.View().Content
+
+	// Select status (focuses ZoneCommand): tree becomes unfocused, changing cursor styling.
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "status")})
+	m = tm.(model.Model)
+	// Return highlight to root via Tab to ZoneTree vs ZoneCommand.
+	tm, _ = m.Update(key("tab")) // back to ZoneTree
+	m = tm.(model.Model)
+	assert.NotEmpty(t, treeFocusedView)
+
+	focusedRootView := m.View().Content
+	tm, _ = m.Update(key("tab")) // to ZoneCommand
+	m = tm.(model.Model)
+	unfocusedRootView := m.View().Content
+	assert.NotEqual(t, focusedRootView, unfocusedRootView)
+}
+
+func TestModel_FlagDetailScrollableWithPgDown(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	cmd := &cobra.Command{
+		Use:  "deploy",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	longUsage := strings.Repeat("Line of flag docs.\n", 20) + "FINAL_SENTINEL_WORD"
+	cmd.Flags().String("config", "", longUsage)
+	root.AddCommand(cmd)
+
+	m := model.New(root, model.Options{})
+	tm, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 20})
+	m = tm.(model.Model)
+	tm, _ = m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "deploy")})
+	m = tm.(model.Model)
+
+	// Initially at top of long flag detail: sentinel at bottom is scrolled out of view.
+	assert.NotContains(t, m.View().Content, "FINAL_SENTINEL_WORD")
+
+	// Scroll flag details down while staying in ZoneFlags.
+	for range 20 {
+		tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
+		m = tm.(model.Model)
+	}
+	assert.Contains(t, m.View().Content, "FINAL_SENTINEL_WORD")
+}
+
+func TestModel_DraftRetainedAcrossTreeNavigation(t *testing.T) {
+	m := ready(fixtureRoot(), model.Options{})
+	// Navigate down to "deploy" via tree and select it.
+	for _, k := range []string{"j", "enter"} {
+		tm, cmd := m.Update(key(k))
+		m = tm.(model.Model)
+		if cmd != nil {
+			tm, _ = m.Update(cmd())
+			m = tm.(model.Model)
+		}
+	}
+
+	// Edit required --name flag -> "prod".
+	tm, _ := m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range "prod" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	require.Contains(t, m.View().Content, "-n prod")
+
+	// Return to ZoneTree, move down to "status", then back up to "deploy".
+	tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	m = tm.(model.Model)
+	for _, k := range []string{"j", "k"} {
+		tm, cmd := m.Update(key(k))
+		m = tm.(model.Model)
+		if cmd != nil {
+			tm, _ = m.Update(cmd())
+			m = tm.(model.Model)
+		}
+	}
+	assert.Contains(t, m.View().Content, "-n prod", "entered flag values should persist when navigating away and back")
+}
+
+func TestModel_LazyCompletionSuggestionsLoadedOnEdit(t *testing.T) {
+	calls := 0
+	root := &cobra.Command{Use: "mycli"}
+	cmd := &cobra.Command{
+		Use:  "deploy",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	cmd.Flags().String("env", "", "target environment")
+	require.NoError(t, cmd.RegisterFlagCompletionFunc("env",
+		func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
+			calls++
+			return []string{"production", "staging"}, cobra.ShellCompDirectiveNoFileComp
+		}))
+	root.AddCommand(cmd)
+
+	m := ready(root, model.Options{})
+	assert.Equal(t, 0, calls, "startup must not invoke completion callbacks")
+
+	// Navigate to deploy via tree so model uses the tree built with CompletionFunc.
+	for _, k := range []string{"j", "enter"} {
+		tm, cmdMsg := m.Update(key(k))
+		m = tm.(model.Model)
+		if cmdMsg != nil {
+			tm, _ = m.Update(cmdMsg())
+			m = tm.(model.Model)
+		}
+	}
+	assert.Equal(t, 0, calls, "merely focusing command must not invoke completion callbacks")
+
+	// Press Enter on --env: triggers async tea.Cmd.
+	tm, sugCmd := m.Update(key("enter"))
+	m = tm.(model.Model)
+	require.NotNil(t, sugCmd)
+
+	// Leaving and re-entering edit mode while the first request is still in
+	// flight must NOT schedule a second concurrent callback.
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+	tm, dupCmd := m.Update(key("enter"))
+	m = tm.(model.Model)
+	assert.Nil(t, dupCmd, "in-flight completion request must be deduplicated")
+
+	tm, _ = m.Update(sugCmd())
+	m = tm.(model.Model)
+	assert.Equal(t, 1, calls)
+
+	// Type "pr", press Right to accept "production", commit with Enter.
+	for _, r := range "pr" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "--env production")
+
+	// Re-opening --env uses cached suggestions without re-invoking callback.
+	_, sugCmd = m.Update(key("enter"))
+	assert.Nil(t, sugCmd)
+	assert.Equal(t, 1, calls)
+}
+
+func TestModel_CountStepperDirectPlusMinus(t *testing.T) {
+	root := &cobra.Command{Use: "mycli"}
+	run := &cobra.Command{
+		Use:  "run",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	run.Flags().CountP("verbose", "v", "verbosity")
+	root.AddCommand(run)
+
+	m := ready(root, model.Options{})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "run")})
+	m = tm.(model.Model)
+
+	// Increment directly with '+' without entering edit mode.
+	tm, _ = m.Update(key("+"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("+"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "mycli run -vv")
+
+	tm, _ = m.Update(key("-"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "mycli run -v")
+	assert.NotContains(t, m.View().Content, "-vv")
+}
+
+func TestModel_NarrowTerminalBoundsCheck(t *testing.T) {
+	cases := []struct {
+		name     string
+		w, h     int
+		tooSmall bool
+	}{
+		{"narrow but usable 40x20", 40, 20, false},
+		{"too short 40x10", 40, 10, true},
+		{"too narrow 25x20", 25, 20, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := model.New(fixtureRoot(), model.Options{})
+			tm, _ := m.Update(tea.WindowSizeMsg{Width: tc.w, Height: tc.h})
+			m = tm.(model.Model)
+
+			view := m.View().Content
+			if tc.tooSmall {
+				assert.Contains(t, view, "Terminal too small")
+			}
+			lines := strings.Split(view, "\n")
+			assert.LessOrEqualf(t, len(lines), tc.h, "rows=%d exceeds height=%d", len(lines), tc.h)
+			for i, line := range lines {
+				assert.LessOrEqualf(t, lipgloss.Width(line), tc.w, "row %d width=%d exceeds width=%d", i, lipgloss.Width(line), tc.w)
+			}
+		})
+	}
+}

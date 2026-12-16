@@ -81,7 +81,7 @@ func buildNode(
 		if !opts.ShowHidden && f.Hidden {
 			return
 		}
-		node.Flags = append(node.Flags, flagFromPflag(f, false))
+		node.Flags = append(node.Flags, flagFromPflag(cmd, f, false))
 	})
 
 	// Extract inherited persistent flags
@@ -92,7 +92,7 @@ func buildNode(
 		if !opts.ShowHidden && f.Hidden {
 			return
 		}
-		node.InheritedFlags = append(node.InheritedFlags, flagFromPflag(f, true))
+		node.InheritedFlags = append(node.InheritedFlags, flagFromPflag(cmd, f, true))
 	})
 
 	// Extract Cobra 1.8+ flag group relationships.
@@ -167,7 +167,7 @@ func buildUseLine(cmd *cobra.Command, node *CommandNode) string {
 	return useLine
 }
 
-func flagFromPflag(f *pflag.Flag, inherited bool) FlagInfo {
+func flagFromPflag(cmd *cobra.Command, f *pflag.Flag, inherited bool) FlagInfo {
 	fi := FlagInfo{
 		Name:        f.Name,
 		Shorthand:   f.Shorthand,
@@ -184,9 +184,35 @@ func flagFromPflag(f *pflag.Flag, inherited bool) FlagInfo {
 	// Check for registered valid values via static completion annotations.
 	if ann, ok := f.Annotations[cobra.BashCompCustom]; ok && len(ann) > 0 {
 		fi.ValidValues = ann
+	} else if fn, ok := cmd.GetFlagCompletionFunc(f.Name); ok && fn != nil {
+		// Capture a panic-safe lazy wrapper for on-demand async suggestions;
+		// never invoke during BuildTree so startup stays instant and pure.
+		fi.CompletionFunc = wrapFlagCompletionFunc(cmd, fn)
 	}
 
 	return fi
+}
+
+// wrapFlagCompletionFunc wraps a Cobra flag completion callback for best-effort
+// on-demand suggestions. It invokes fn with nil args and unparsed default flags
+// (since Cobra flags are never mutated by the explorer), recovers panics, and
+// ignores file/directory/error directives.
+func wrapFlagCompletionFunc(cmd *cobra.Command, fn cobra.CompletionFunc) func(toComplete string) []string {
+	return func(toComplete string) (values []string) {
+		defer func() {
+			if recover() != nil {
+				values = nil
+			}
+		}()
+		completions, directive := fn(cmd, nil, toComplete)
+		const nonSuggestionDirectives = cobra.ShellCompDirectiveError |
+			cobra.ShellCompDirectiveFilterFileExt |
+			cobra.ShellCompDirectiveFilterDirs
+		if directive&nonSuggestionDirectives != 0 || len(completions) == 0 {
+			return nil
+		}
+		return cleanValidArgs(completions)
+	}
 }
 
 // extractFlagGroups collects unique, sorted Cobra flag groups for the given

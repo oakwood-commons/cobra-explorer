@@ -73,8 +73,13 @@ type FlagInfo struct {
 	Inherited   bool
 	NoOptDefVal string
 
-	// Enum support: if the flag has registered completion with fixed values.
+	// Enum support: if the flag has registered static completion values.
 	ValidValues []string
+
+	// Dynamic completion callback captured lazily from Cobra's
+	// RegisterFlagCompletionFunc. Never invoked during BuildTree; called
+	// asynchronously on demand when the user edits the flag.
+	CompletionFunc func(toComplete string) []string
 }
 
 // IsLeaf returns true if the node has no visible children.

@@ -85,3 +85,15 @@ func TestCalculate_TreeWidthApproxPercent(t *testing.T) {
 	expected := int(200 * layout.TreeWidthPct)
 	assert.Equal(t, expected, treeOuterW)
 }
+
+func TestCalculateFit_RespectsNarrowTerminals(t *testing.T) {
+	ly := layout.CalculateFit(40, 20, layout.ContentHints{DescContentRows: 5, FlagContentRows: 4})
+	assert.Equal(t, 40, ly.TermW)
+	assert.Equal(t, 20, ly.TermH)
+	assert.Equal(t, 40, (ly.TreeInnerW+layout.BorderSize)+(ly.DescInnerW+layout.BorderSize))
+	assert.Equal(t, 40, ly.CmdBarInnerW+layout.BorderSize)
+
+	tiny := layout.CalculateFit(10, 5, layout.ContentHints{})
+	assert.Equal(t, layout.HardMinTermW, tiny.TermW)
+	assert.Equal(t, layout.HardMinTermH, tiny.TermH)
+}

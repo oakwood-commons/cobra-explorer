@@ -13,7 +13,7 @@ An interactive TUI for any [Cobra](https://github.com/spf13/cobra)-based CLI app
 
 - **Command tree navigation** — Browse all commands and subcommands (including deprecated commands with strikethrough and notices) in an interactive tree
 - **Flag discovery** — See all flags with types, defaults, required/inherited badges, flag-group rules, and descriptions
-- **Command builder** — Assemble commands visually with type-aware, validated flag inputs (using each flag's shorthand form when available), positional argument inputs (`cmd.Use` placeholders, `ValidArgs`, and `cmd.Args` validation), and live flag-group validation
+- **Command builder** — Assemble commands visually with type-aware, validated flag inputs (using each flag's shorthand form when available), positional argument inputs (`cmd.Use` placeholders, `ValidArgs`, and `cmd.Args` validation), live flag-group validation, and per-command session draft retention across tree navigation
 - **Clipboard copy** — Copy the assembled command string to your clipboard
 - **Zero-config integration** — Add to any Cobra CLI with a single line of code
 
@@ -202,7 +202,7 @@ and `LightPalette` for reference.
 
 ## Key Bindings
 
-The UI has four focus zones (tree, description, flags, command bar). Press `Tab` /
+The UI has four focus zones (tree, description, flags, command bar) and adapts to narrow terminals down to `30x11` (smaller terminals show a resize notice instead of overflowing borders). Press `Tab` /
 `Shift+Tab` to move between the zones that are available for the selected command;
 only the focused zone responds to arrow keys and `Enter`.
 
@@ -218,8 +218,14 @@ only the focused zone responds to arrow keys and `Enter`.
 | `Home` / `End` | Tree | Jump to first / last command |
 | `↑`/`k`, `↓`/`j` | Description | Scroll the description text |
 | `↑`/`k`, `↓`/`j` | Flags / Args | Move between positional arguments and flags |
+| `PgUp`/`Ctrl+U`, `PgDn`/`Ctrl+D` | Flags / Args | Scroll long flag or argument details |
 | `Space` | Flag (bool) | Toggle the flag |
+| `+` / `-` | Flag (count) | Increment / decrement a count flag directly |
 | `Enter` | Flags / Args | Toggle a bool, or start editing an argument or value flag |
+| `Alt+←`/`Alt+→`, `Ctrl+W`, `Ctrl+U` | Flag / Arg (editing) | Word navigation, delete previous word, clear before cursor (bracketed paste also supported) |
+| `→` (at end) / `↑`/`↓` | Flag (editing) | Accept / cycle async completion suggestions |
+| `Alt+Enter` / `Ctrl+N` | Flag (`stringArray`, editing) | Commit current item and add another (commas stay literal) |
+| `Backspace` / `Delete` | Flag (choice, editing) | Clear the selected enum value |
 | `Enter` / `Tab` | Flag / Arg (editing) | Validate and commit the value (invalid typed values stay in edit mode with an inline error) |
 | `Esc` | Flag / Arg (editing) | Cancel and restore the previous value |
 | `Enter` | Command Bar | Paste the command to the shell |

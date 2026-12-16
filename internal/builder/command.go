@@ -8,7 +8,13 @@ import (
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
 )
 
+// StringArraySep separates individual elements of a stringArray flag value
+// without conflicting with literal commas inside elements. NUL cannot appear
+// in POSIX argv strings.
+const StringArraySep = "\x00"
+
 // maxRepeatedCountShorthand is the highest count flag value emitted as a
+
 // repeated shorthand cluster (e.g. -vvvv). Higher counts use explicit
 // assignment (-v=5) to stay compact.
 const maxRepeatedCountShorthand = 4
@@ -112,10 +118,20 @@ func flagArgs(f tree.FlagInfo, val string) []string {
 		default:
 			return []string{fmt.Sprintf("%s=%d", flagArg, n)}
 		}
-	case "stringSlice", "stringArray":
+	case "stringSlice":
 		var out []string
 		for _, v := range strings.Split(val, ",") {
 			v = strings.TrimSpace(v)
+			if v != "" {
+				out = append(out, flagArg, v)
+			}
+		}
+		return out
+	case "stringArray":
+		// stringArray preserves literal commas inside each element; items are
+		// separated by StringArraySep (\x00).
+		var out []string
+		for _, v := range strings.Split(val, StringArraySep) {
 			if v != "" {
 				out = append(out, flagArg, v)
 			}

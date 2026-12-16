@@ -81,6 +81,11 @@ const (
 	MinTermW = 60
 	MinTermH = 12
 
+	// Hard minimum dimensions below which bordered panels cannot physically fit
+	// without overflowing the terminal.
+	HardMinTermW = 30
+	HardMinTermH = 11
+
 	TreeWidthPct = 0.30
 
 	HeaderH      = 1
@@ -89,7 +94,8 @@ const (
 	BorderSize   = 2 // 1 char on each side (top+bottom or left+right)
 )
 
-// Calculate computes inner dimensions from terminal size and content hints.
+// Calculate computes inner dimensions from terminal size and content hints,
+// clamping small inputs up to MinTermW x MinTermH.
 func Calculate(termW, termH int, hints ContentHints) Layout {
 	if termW < MinTermW {
 		termW = MinTermW
@@ -97,9 +103,28 @@ func Calculate(termW, termH int, hints ContentHints) Layout {
 	if termH < MinTermH {
 		termH = MinTermH
 	}
+	return calculate(termW, termH, hints)
+}
 
+// CalculateFit computes inner dimensions constrained to the actual terminal
+// dimensions down to HardMinTermW x HardMinTermH so narrow terminals never
+// soft-wrap panel borders or overflow terminal height.
+func CalculateFit(termW, termH int, hints ContentHints) Layout {
+	if termW < HardMinTermW {
+		termW = HardMinTermW
+	}
+	if termH < HardMinTermH {
+		termH = HardMinTermH
+	}
+	return calculate(termW, termH, hints)
+}
+
+func calculate(termW, termH int, hints ContentHints) Layout {
 	// --- Widths ---
 	treeOuterW := int(float64(termW) * TreeWidthPct)
+	if treeOuterW < BorderSize+1 {
+		treeOuterW = BorderSize + 1
+	}
 	rightOuterW := termW - treeOuterW
 
 	treeInnerW := treeOuterW - BorderSize
@@ -133,8 +158,12 @@ func Calculate(termW, termH int, hints ContentHints) Layout {
 		rightInnerTotal = 2
 	}
 
-	// Each panel needs at minimum: 1 title row + 1 content row = 2 inner rows.
-	const minPanelInner = 2
+	// Each panel needs at minimum: 1 title row + 1 content row = 2 inner rows
+	// (or 1 row each if rightInnerTotal < 4 on an 11-row terminal).
+	minPanelInner := 2
+	if rightInnerTotal < 4 {
+		minPanelInner = 1
+	}
 
 	// Desired inner heights: title + content
 	descInnerWant := 1 + hints.DescContentRows

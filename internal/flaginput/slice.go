@@ -3,26 +3,51 @@ package flaginput
 import (
 	"strings"
 
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
+	"github.com/oakwood-commons/cobra-explorer/internal/builder"
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
 )
 
-// SliceInput handles stringSlice and stringArray flags.
+// SliceInput handles stringSlice (comma-delimited) and stringArray
+// (comma-preserving, multi-element) flags.
 type SliceInput struct {
-	flag    tree.FlagInfo
-	label   string // optional custom display label (used for positional args)
-	values  []string
-	buffer  string
-	cursor  int
-	focused bool
+	flag      tree.FlagInfo
+	label     string // optional custom display label (used for positional args)
+	arrayMode bool   // true for pflag stringArray (preserves literal commas in items)
+	values    []string
+	input     textinput.Model
+	focused   bool
 }
 
 // NewSliceInput creates a multi-value flag input.
 func NewSliceInput(f tree.FlagInfo) FlagInput {
+	return newSliceInput(f)
+}
+
+func newSliceInput(f tree.FlagInfo) *SliceInput {
 	return &SliceInput{
-		flag: f,
+		flag:      f,
+		arrayMode: f.Type == "stringArray",
+		input:     newEmbeddedTextInput(),
 	}
+}
+
+func (s *SliceInput) sep() string {
+	if s.arrayMode {
+		return builder.StringArraySep
+	}
+	return ","
+}
+
+func (s *SliceInput) displaySep() string {
+	if s.arrayMode {
+		return " | "
+	}
+	return ", "
 }
 
 func (s *SliceInput) Flag() tree.FlagInfo { return s.flag }
@@ -32,66 +57,70 @@ func (s *SliceInput) Value() string {
 	if len(s.values) == 0 {
 		return ""
 	}
-	return strings.Join(s.values, ",")
+	return strings.Join(s.values, s.sep())
 }
 
 func (s *SliceInput) SetValue(v string) FlagInput {
 	if v == "" {
 		s.values = nil
 	} else {
-		s.values = strings.Split(v, ",")
+		s.values = strings.Split(v, s.sep())
 	}
 	return s
 }
 
 func (s *SliceInput) Focus() FlagInput {
 	s.focused = true
-	s.buffer = ""
-	s.cursor = 0
+	s.input.SetValue("")
+	s.input.CursorEnd()
+	_ = s.input.Focus()
 	return s
 }
 
 func (s *SliceInput) Blur() FlagInput {
-	if s.buffer != "" {
-		s.values = append(s.values, strings.TrimSpace(s.buffer))
-		s.buffer = ""
-	}
+	s.commitBuffer()
+	s.input.Blur()
 	s.focused = false
 	return s
+}
+
+func (s *SliceInput) commitBuffer() {
+	raw := s.input.Value()
+	if !s.arrayMode {
+		raw = strings.TrimSpace(raw)
+	}
+	if raw != "" {
+		s.values = append(s.values, raw)
+	}
+	s.input.SetValue("")
+	s.input.CursorEnd()
 }
 
 func (s *SliceInput) HandleKey(msg tea.KeyPressMsg) FlagInput {
 	switch msg.String() {
 	case "backspace":
-		if s.cursor > 0 && len(s.buffer) > 0 {
-			s.buffer = s.buffer[:s.cursor-1] + s.buffer[s.cursor:]
-			s.cursor--
-		} else if s.buffer == "" && len(s.values) > 0 {
-			// Remove last value
+		if s.input.Value() == "" && len(s.values) > 0 {
 			s.values = s.values[:len(s.values)-1]
+			return s
 		}
 	case ",":
-		// Commit current buffer as a value
-		v := strings.TrimSpace(s.buffer)
-		if v != "" {
-			s.values = append(s.values, v)
+		if !s.arrayMode {
+			s.commitBuffer()
+			return s
 		}
-		s.buffer = ""
-		s.cursor = 0
-	case "left":
-		if s.cursor > 0 {
-			s.cursor--
-		}
-	case "right":
-		if s.cursor < len(s.buffer) {
-			s.cursor++
-		}
-	default:
-		if msg.Text != "" {
-			s.buffer = s.buffer[:s.cursor] + msg.Text + s.buffer[s.cursor:]
-			s.cursor += len(msg.Text)
+	case "alt+enter", "ctrl+n":
+		if s.arrayMode {
+			s.commitBuffer()
+			return s
 		}
 	}
+	s.input, _ = s.input.Update(msg)
+	return s
+}
+
+// HandlePaste forwards bracketed paste messages to the embedded text input.
+func (s *SliceInput) HandlePaste(msg tea.PasteMsg) FlagInput {
+	s.input, _ = s.input.Update(msg)
 	return s
 }
 
@@ -108,13 +137,11 @@ func (s *SliceInput) Render(isCursor, isEditing bool, maxWidth int) string {
 	var valueDisplay string
 	switch {
 	case isEditing:
-		existing := strings.Join(s.values, ", ")
-		if existing != "" {
-			existing += ", "
-		}
-		valueDisplay = "[" + existing + s.buffer + "|]"
+		valueDisplay = s.renderEditValue(label, maxWidth)
 	case len(s.values) > 0:
-		valueDisplay = "[" + strings.Join(s.values, ", ") + "]"
+		valueDisplay = "[" + strings.Join(s.values, s.displaySep()) + "]"
+	case cleanSliceDefValue(f.DefValue) != "":
+		valueDisplay = "[" + cleanSliceDefValue(f.DefValue) + "]"
 	default:
 		valueDisplay = "[        ]"
 	}
@@ -127,9 +154,67 @@ func (s *SliceInput) Render(isCursor, isEditing bool, maxWidth int) string {
 		line = "  " + line
 	}
 
-	if maxWidth > 0 && len(line) > maxWidth {
-		line = line[:maxWidth-3] + "..."
+	return truncateLine(line, maxWidth)
+}
+
+// renderEditValue renders committed items alongside the live edit buffer,
+// left-clipping older committed items with "<" so the active cursor always
+// remains visible inside maxWidth.
+func (s *SliceInput) renderEditValue(label string, maxWidth int) string {
+	existing := strings.Join(s.values, s.displaySep())
+	if existing != "" {
+		existing += s.displaySep()
 	}
 
-	return line
+	ti := s.input
+	if maxWidth <= 0 {
+		return "[" + existing + ti.View() + "]"
+	}
+
+	// Space available inside "[" and "]": total - cursor(2) - label - space(1) - brackets(2).
+	innerAvail := maxWidth - lipgloss.Width(label) - 5
+	if innerAvail < 2 {
+		innerAvail = 2
+	}
+
+	// Reserve at least half the box (or enough for the live input) for the
+	// active buffer so typing stays comfortable even with many prior items.
+	minBufCols := innerAvail / 2
+	if minBufCols < 2 {
+		minBufCols = 2
+	}
+	maxExistingCols := innerAvail - minBufCols
+	existingW := lipgloss.Width(existing)
+	if existingW > maxExistingCols {
+		if maxExistingCols <= 1 {
+			existing = "<"
+		} else {
+			keep := maxExistingCols - 1
+			existing = "<" + ansi.Cut(existing, existingW-keep, existingW)
+		}
+		existingW = lipgloss.Width(existing)
+	}
+
+	// bubbles textinput renders Width+1 columns (including trailing cursor).
+	tiWidth := innerAvail - existingW - 1
+	if tiWidth < 1 {
+		tiWidth = 1
+	}
+	ti.SetWidth(tiWidth)
+	ti.SetCursor(ti.Position())
+
+	return "[" + existing + ti.View() + "]"
+}
+
+// cleanSliceDefValue strips pflag's surrounding "[...]" brackets from default
+// slice values (e.g. "[default]" -> "default") and returns "" for empty slices.
+func cleanSliceDefValue(def string) string {
+	def = strings.TrimSpace(def)
+	if def == "" || def == "[]" {
+		return ""
+	}
+	if strings.HasPrefix(def, "[") && strings.HasSuffix(def, "]") {
+		def = strings.TrimSpace(def[1 : len(def)-1])
+	}
+	return def
 }

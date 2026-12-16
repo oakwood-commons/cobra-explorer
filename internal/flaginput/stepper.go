@@ -11,8 +11,9 @@ import (
 
 // Stepper handles count/int flags with increment/decrement.
 type Stepper struct {
-	flag  tree.FlagInfo
-	value int
+	flag    tree.FlagInfo
+	value   int
+	focused bool
 }
 
 // NewStepper creates a stepper flag input.
@@ -25,7 +26,7 @@ func NewStepper(f tree.FlagInfo) FlagInput {
 }
 
 func (s *Stepper) Flag() tree.FlagInfo { return s.flag }
-func (s *Stepper) IsFocused() bool     { return false }
+func (s *Stepper) IsFocused() bool     { return s.focused }
 
 func (s *Stepper) Value() string {
 	if s.value == 0 {
@@ -40,8 +41,15 @@ func (s *Stepper) SetValue(v string) FlagInput {
 	return s
 }
 
-func (s *Stepper) Focus() FlagInput { return s }
-func (s *Stepper) Blur() FlagInput  { return s }
+func (s *Stepper) Focus() FlagInput {
+	s.focused = true
+	return s
+}
+
+func (s *Stepper) Blur() FlagInput {
+	s.focused = false
+	return s
+}
 
 func (s *Stepper) HandleKey(msg tea.KeyPressMsg) FlagInput {
 	switch msg.String() {
@@ -57,17 +65,17 @@ func (s *Stepper) HandleKey(msg tea.KeyPressMsg) FlagInput {
 
 func (s *Stepper) Validate() error { return nil }
 
-func (s *Stepper) Render(isCursor, _ bool, maxWidth int) string {
+func (s *Stepper) Render(isCursor, isEditing bool, maxWidth int) string {
 	f := s.flag
 
-	var label string
-	if f.Shorthand != "" {
-		label = fmt.Sprintf("-%s, --%-16s", f.Shorthand, f.Name)
-	} else {
-		label = fmt.Sprintf("    --%-16s", f.Name)
-	}
+	label := flagLabel(f)
 
-	valueDisplay := fmt.Sprintf("[%d +/-]", s.value)
+	var valueDisplay string
+	if isEditing {
+		valueDisplay = fmt.Sprintf("[> %d +/- <]", s.value)
+	} else {
+		valueDisplay = fmt.Sprintf("[%d +/-]", s.value)
+	}
 
 	line := label + " " + valueDisplay
 
@@ -77,9 +85,5 @@ func (s *Stepper) Render(isCursor, _ bool, maxWidth int) string {
 		line = "  " + line
 	}
 
-	if maxWidth > 0 && len(line) > maxWidth {
-		line = line[:maxWidth-3] + "..."
-	}
-
-	return line
+	return truncateLine(line, maxWidth)
 }
