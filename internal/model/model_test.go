@@ -1558,6 +1558,33 @@ func TestModel_FlagSearchZeroMatchesKeepsZoneFocusable(t *testing.T) {
 	tm, _ = m.Update(key("esc"))
 	m = tm.(model.Model)
 	assert.Contains(t, m.View().Content, "--name")
+
+	// Toggling 'r' and 'i' (yielding 0 matches on a command with no required flags)
+	// must also be cleared by pressing Esc.
+	root := &cobra.Command{Use: "mycli"}
+	root.PersistentFlags().Bool("verbose", false, "global verbose")
+	cmd := &cobra.Command{
+		Use:  "version",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	root.AddCommand(cmd)
+
+	m2 := ready(root, model.Options{})
+	tm, _ = m2.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "version")})
+	m2 = tm.(model.Model)
+	tm, _ = m2.Update(key("i")) // hide inherited -> 0 visible rows
+	m2 = tm.(model.Model)
+	tm, _ = m2.Update(key("r")) // required-only -> still 0 visible rows
+	m2 = tm.(model.Model)
+	require.Contains(t, m2.View().Content, "No matching inputs")
+	assert.Contains(t, m2.View().Content, "Esc: clear filters")
+
+	tm, _ = m2.Update(key("esc"))
+	m2 = tm.(model.Model)
+	view := m2.View().Content
+	assert.Contains(t, view, "--verbose", "Esc must clear i/r filters and restore flags")
+	assert.NotContains(t, view, "[local]")
+	assert.NotContains(t, view, "[required]")
 }
 
 func TestModel_FlagSearchEscCancelsAndPositionalArgsFilter(t *testing.T) {

@@ -223,7 +223,7 @@ only the focused zone responds to arrow keys and `Enter`.
 | `/` | Flags / Args | Fuzzy-search arguments and flags by name, shorthand, or usage (`Enter` keeps filter, `Esc` clears) |
 | `i` | Flags / Args | Toggle inherited (global) flags on or off (persists across commands) |
 | `r` | Flags / Args | Toggle required-only (`*`) inputs (resets on command switch) |
-| `Esc` | Flags / Args (filtered) | Clear the active flag search filter |
+| `Esc` | Flags / Args (filtered) | Clear active flag search and filters (`i`/`r`/`/`) |
 | `PgUp`/`Ctrl+U`, `PgDn`/`Ctrl+D` | Flags / Args | Scroll long flag or argument details |
 | `Space` | Flag (bool) | Toggle the flag |
 | `+` / `-` | Flag (count) | Increment / decrement a count flag directly |

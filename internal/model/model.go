@@ -361,12 +361,18 @@ func (m Model) handleFlags(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.syncDescViewport()
 		return m, nil
 	case "esc":
-		if m.flagQuery != "" {
+		switch {
+		case m.flagQuery != "":
 			m.flagQuery = ""
 			m.flagSearchInput.SetValue("")
-			m.recomputeVisibleInputs()
-			m.syncDescViewport()
+		case m.requiredOnly || m.hideInherited:
+			m.requiredOnly = false
+			m.hideInherited = false
+		default:
+			return m, nil
 		}
+		m.recomputeVisibleInputs()
+		m.syncDescViewport()
 		return m, nil
 	case "pgdown", "ctrl+d":
 		m.descVP.HalfPageDown()
@@ -1448,12 +1454,15 @@ func (m Model) footerHints() string {
 	switch m.zone {
 	case ZoneTree:
 		if m.treeM.HasFilter() {
-			return common + "  │  ↑/↓: navigate  /: search  Esc: clear  │  q: quit"
+			return common + "  │  ↑/↓: navigate  /: search  Esc: clear filter  │  q: quit"
 		}
 		return common + "  │  ↑/↓: navigate  ←/→: collapse/expand  /: search  │  q: quit"
 	case ZoneDesc:
 		return common + "  │  ↑/↓: scroll  │  q: quit"
 	case ZoneFlags:
+		if m.flagQuery != "" || m.hideInherited || m.requiredOnly {
+			return common + "  │  ↑/↓: navigate  Enter: edit  /: search  i: local  r: required  Esc: clear filters  │  q: quit"
+		}
 		return common + "  │  ↑/↓: navigate  Enter: edit  /: search  i: local  r: required  │  q: quit"
 	case ZoneCommand:
 		return common + "  │  c: copy  Enter: paste  ←/→: scroll  │  q: quit"
