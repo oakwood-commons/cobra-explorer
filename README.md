@@ -247,7 +247,7 @@ only the focused zone responds to arrow keys and `Enter`.
 | `←`/`h`, `→`/`l` | Command Bar | Scroll a long command horizontally |
 | `Home`/`0`, `End`/`$` | Command Bar | Jump to the start / end of the command |
 
-**Mouse:** Click any panel to focus it, click commands to select or expand/collapse, click boolean flags to toggle immediately (click other flags/args to focus and click again to edit), click `[Copy]` in the Command Bar or `theme:` / `?: help` in the header bar, click-and-drag inside any panel (or the `?` Help modal) to highlight and auto-copy text without grabbing panel borders, and use the scroll wheel over any panel, Command Bar, or open modal.
+**Mouse:** Click any panel to focus it, click commands to select or expand/collapse, click boolean flags to toggle immediately (click other flags/args to focus and click again to edit), click `[Copy]` in the Command Bar or `theme:` / `?: help` in the header bar, click-and-drag inside any panel (or the `?` Help modal) to highlight and auto-copy text without grabbing panel borders, and use the scroll wheel over any panel, Command Bar, or open modal. Hold `Shift` (or `Option` on macOS Terminal/iTerm2) while dragging if you want native terminal text selection instead.
 
 ## Architecture
 

@@ -116,14 +116,13 @@ func (m Model) headerButtonRects() (themeBtn, helpBtn rect) {
 }
 
 func wheelDir(btn tea.MouseButton) int {
-	switch btn {
-	case tea.MouseWheelUp:
+	if btn == tea.MouseWheelUp {
 		return -1
-	case tea.MouseWheelDown:
-		return 1
-	default:
-		return 0
 	}
+	if btn == tea.MouseWheelDown {
+		return 1
+	}
+	return 0
 }
 
 func (m Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
@@ -175,13 +174,19 @@ func (m Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 			m.scrollFlagsBy(dir * mouseWheelRows)
 		}
 	case m.cmdBarRect().contains(x, y):
-		switch msg.Button {
-		case tea.MouseWheelUp, tea.MouseWheelLeft:
+		hdir := dir
+		if msg.Button == tea.MouseWheelLeft {
+			hdir = -1
+		}
+		if msg.Button == tea.MouseWheelRight {
+			hdir = 1
+		}
+		if hdir < 0 {
 			m.cmdScroll -= mouseWheelCmdCols
 			if m.cmdScroll < 0 {
 				m.cmdScroll = 0
 			}
-		case tea.MouseWheelDown, tea.MouseWheelRight:
+		} else if hdir > 0 {
 			m.cmdScroll += mouseWheelCmdCols
 			m.clampCmdScroll()
 		}
