@@ -69,6 +69,71 @@ func (m Model) SetTheme(th theme.Theme) Model {
 	return m
 }
 
+// BlurSearch exits inline search input mode while keeping any active query applied.
+func (m Model) BlurSearch() Model {
+	if m.searching {
+		m.searching = false
+		m.searchInput.Blur()
+		m.ensureCursorVisible()
+	}
+	return m
+}
+
+// ScrollBy shifts the visible viewport by delta rows without changing the cursor.
+// Because the cursor is left untouched, a subsequent keyboard navigation step
+// will snap the viewport back to the cursor via ensureCursorVisible.
+func (m Model) ScrollBy(delta int) Model {
+	listH := m.ListHeight()
+	if listH <= 0 || len(m.visible) <= listH {
+		m.scroll = 0
+		return m
+	}
+	m.scroll += delta
+	maxScroll := len(m.visible) - listH
+	if m.scroll < 0 {
+		m.scroll = 0
+	}
+	if m.scroll > maxScroll {
+		m.scroll = maxScroll
+	}
+	return m
+}
+
+// ClickRow handles a left-click at viewport rowOffset and inner column relX.
+// Clicking a group toggles expand/collapse; clicking a runnable leaf selects it;
+// clicking a runnable parent toggles expand on its disclosure chevron (or when
+// already focused) and selects it otherwise.
+func (m Model) ClickRow(rowOffset, relX int) (Model, tea.Cmd) {
+	if m.searching {
+		m.searching = false
+		m.searchInput.Blur()
+	}
+	idx := m.scroll + rowOffset
+	if idx < 0 || idx >= len(m.visible) {
+		return m, nil
+	}
+	node := m.visible[idx]
+	wasCursor := m.cursor == node
+	m.cursor = node
+	m.ensureCursorVisible()
+
+	hasChildren := len(node.Children) > 0
+	chevronStart := node.Depth * 2
+	onChevron := hasChildren && relX >= chevronStart && relX <= chevronStart+1
+
+	if hasChildren && (!node.Runnable || onChevron || wasCursor) {
+		key := pathKey(node)
+		m.expanded[key] = !m.expanded[key]
+		m.recomputeVisible()
+		m.ensureCursorVisible()
+		return m, m.emitHighlight()
+	}
+	if node.Runnable {
+		return m, m.selectCmd()
+	}
+	return m, m.emitHighlight()
+}
+
 // Cursor returns the currently highlighted node (nil when a filter has zero matches).
 func (m Model) Cursor() *CommandNode {
 	return m.cursor

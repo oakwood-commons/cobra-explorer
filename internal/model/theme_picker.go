@@ -45,14 +45,10 @@ func (m *Model) openThemePicker() {
 func (m Model) handleThemePicker(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "t", "q":
-		m.pickingTheme = false
-		m.applyTheme(m.preTheme)
-		m.themeSet = m.preThemeSet
+		m.cancelThemePicker()
 		return m, nil
 	case "enter":
-		m.previewSelectedTheme()
-		m.themeSet = true
-		m.pickingTheme = false
+		m.confirmThemePicker()
 		return m, nil
 	case "j", "down":
 		if m.themeCursor < len(m.themeNames)-1 {
@@ -80,6 +76,18 @@ func (m Model) handleThemePicker(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+func (m *Model) confirmThemePicker() {
+	m.previewSelectedTheme()
+	m.themeSet = true
+	m.pickingTheme = false
+}
+
+func (m *Model) cancelThemePicker() {
+	m.pickingTheme = false
+	m.applyTheme(m.preTheme)
+	m.themeSet = m.preThemeSet
 }
 
 func (m *Model) previewSelectedTheme() {

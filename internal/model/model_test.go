@@ -9,6 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1988,4 +1989,550 @@ func TestModel_HelpModal_ToggleScrollThemeAndBounds(t *testing.T) {
 			}
 		})
 	}
+}
+
+func clickAt(m model.Model, x, y int) (model.Model, tea.Cmd) {
+	tm, _ := m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	m = tm.(model.Model)
+	tm, cmd := m.Update(tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseLeft})
+	return tm.(model.Model), cmd
+}
+
+func dragSelect(m model.Model, x1, y1, x2, y2 int) (model.Model, tea.Cmd) {
+	tm, _ := m.Update(tea.MouseClickMsg{X: x1, Y: y1, Button: tea.MouseLeft})
+	m = tm.(model.Model)
+	tm, _ = m.Update(tea.MouseMotionMsg{X: x2, Y: y2, Button: tea.MouseLeft})
+	m = tm.(model.Model)
+	tm, cmd := m.Update(tea.MouseReleaseMsg{X: x2, Y: y2, Button: tea.MouseLeft})
+	return tm.(model.Model), cmd
+}
+
+func TestModel_MouseModeEnabled(t *testing.T) {
+	m := ready(fixtureRoot(), model.Options{})
+	assert.Equal(t, tea.MouseModeCellMotion, m.View().MouseMode)
+}
+
+func TestModel_MouseClicks_TreeFlagsCopyHeaderAndModals(t *testing.T) {
+	// Build a tree with a group ("run" -> "server") plus "deploy" (string + bool flags).
+	root := &cobra.Command{Use: "mycli", Short: "My CLI"}
+	deploy := &cobra.Command{
+		Use:   "deploy",
+		Short: "Deploy app",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	deploy.Flags().StringP("name", "n", "", "deployment name")
+	deploy.Flags().BoolP("verbose", "v", false, "verbose logging")
+
+	runGroup := &cobra.Command{Use: "run", Short: "Run tasks"}
+	runGroup.AddCommand(&cobra.Command{
+		Use:   "server",
+		Short: "Start server",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	})
+	root.AddCommand(deploy, runGroup)
+
+	fakeClip := &mockClipboard{available: true}
+	m := ready(root, model.Options{Clipboard: fakeClip})
+	// At 120x40: Tree outer X=[0..35], Y=[1..35] (title at Y=2, rows start Y=3).
+	// Visible tree rows initially: mycli(Y=3), deploy(Y=4), run(Y=5).
+
+	// 1. Click non-runnable group "run" (Y=5) -> expands "server" at Y=6.
+	var cmd tea.Cmd
+	m, cmd = clickAt(m, 6, 5)
+	if cmd != nil {
+		tm, _ := m.Update(cmd())
+		m = tm.(model.Model)
+	}
+	assert.Contains(t, m.View().Content, "server")
+
+	// 2. Click runnable command "deploy" (Y=4) -> selects deploy and focuses Flags zone.
+	m, cmd = clickAt(m, 6, 4)
+	if cmd != nil {
+		tm, _ := m.Update(cmd())
+		m = tm.(model.Model)
+	}
+	require.Contains(t, m.View().Content, "--name")
+	require.Contains(t, m.View().Content, "[Copy]")
+
+	// Find exact screen Y of "--name" and "--verbose" inside the rendered frame.
+	findRowY := func(substr string) (y int) {
+		for idx, ln := range strings.Split(m.View().Content, "\n") {
+			if strings.Contains(ln, substr) {
+				return idx
+			}
+		}
+		t.Fatalf("could not find %q in rendered view", substr)
+		return -1
+	}
+
+	// 3. Single click on boolean "--verbose" toggles it immediately (-v appears).
+	verboseY := findRowY("--verbose")
+	m, _ = clickAt(m, 50, verboseY)
+	assert.Contains(t, m.View().Content, "mycli deploy -v")
+
+	// 4. First click on string "--name" focuses it; second click opens edit mode;
+	// typing then clicking outside (Tree) cancels edit and restores empty value.
+	nameY := findRowY("--name")
+	m, _ = clickAt(m, 50, nameY)
+	assert.Contains(t, m.View().Content, "deployment name")
+	assert.NotContains(t, m.View().Content, "Enter/Tab: confirm")
+
+	m, _ = clickAt(m, 50, nameY)
+	assert.Contains(t, m.View().Content, "Enter/Tab: confirm")
+	tm, _ := m.Update(key("x"))
+	m = tm.(model.Model)
+	// Click inside Tree panel cancels edit cleanly and switches focus to Tree.
+	m, _ = clickAt(m, 2, 2)
+	assert.NotContains(t, m.View().Content, "-n x")
+	assert.NotContains(t, m.View().Content, "Enter/Tab: confirm")
+
+	// 5. Click [Copy] pill on the Command Bar row triggers clipboard copy.
+	cmdY := findRowY("[Copy]")
+	// [Copy] sits right-aligned inside inner width 118 (X = 113..118).
+	m, cmd = clickAt(m, 115, cmdY)
+	require.NotNil(t, cmd)
+	tm, _ = m.Update(cmd())
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "✓ Copied")
+	assert.Equal(t, "mycli deploy -v", fakeClip.written)
+
+	// 6. Click "?: help" in header bar (Y=0, right edge) opens Help modal; clicking outside closes it.
+	m, _ = clickAt(m, 116, 0)
+	assert.Contains(t, m.View().Content, "Keyboard Shortcuts")
+	m, _ = clickAt(m, 0, 0) // outside centered modal
+	assert.NotContains(t, m.View().Content, "Keyboard Shortcuts")
+
+	// 7. Click "theme: dark" in header bar (Y=0) opens Theme Picker; clicking dracula previews,
+	// second click confirms; clicking outside cancels and restores.
+	headerPlain := strings.Split(m.View().Content, "\n")[0]
+	require.Contains(t, headerPlain, "theme: dark")
+	// "theme: dark  ?: help " is 21 cols wide at right edge of 120 -> theme starts at X=99.
+	m, _ = clickAt(m, 102, 0)
+	require.Contains(t, m.View().Content, "Select Theme")
+	draculaY := findRowY("dracula")
+	m, _ = clickAt(m, 60, draculaY) // first click previews dracula
+	assert.Contains(t, m.View().Content, "theme: dracula")
+	assert.Contains(t, m.View().Content, "Select Theme")
+	// Click outside modal cancels and restores dark.
+	m, _ = clickAt(m, 0, 0)
+	assert.NotContains(t, m.View().Content, "Select Theme")
+	assert.Contains(t, m.View().Content, "theme: dark")
+
+	// Re-open, click dracula twice -> confirms dracula.
+	m, _ = clickAt(m, 102, 0)
+	draculaY = findRowY("dracula")
+	m, _ = clickAt(m, 60, draculaY)
+	m, _ = clickAt(m, 60, draculaY)
+	assert.NotContains(t, m.View().Content, "Select Theme")
+	assert.Contains(t, m.View().Content, "theme: dracula")
+
+	// 8. Clicking a visible tree row while tree '/' search bar is open selects the exact row (no off-by-one).
+	m, _ = clickAt(m, 2, 2) // focus Tree
+	tm, _ = m.Update(key("/"))
+	m = tm.(model.Model)
+	for _, r := range "srv" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	srvY := findRowY("server")
+	m, cmd = clickAt(m, 8, srvY)
+	if cmd != nil {
+		tm, _ = m.Update(cmd())
+		m = tm.(model.Model)
+	}
+	assert.Contains(t, m.View().Content, "mycli run server")
+}
+
+func TestModel_MouseWheel_ScrollsHoveredPanelAndModals(t *testing.T) {
+	root := &cobra.Command{Use: "mycli", Short: "My CLI"}
+	longDesc := strings.Repeat("Detailed documentation line for scrolling.\n", 30)
+	cmd := &cobra.Command{
+		Use:   "big",
+		Short: "Big command",
+		Long:  longDesc,
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	for i := range 25 {
+		cmd.Flags().String(fmt.Sprintf("flag-%02d", i), "", "flag description")
+	}
+	root.AddCommand(cmd)
+	for i := range 25 {
+		root.AddCommand(&cobra.Command{
+			Use:  fmt.Sprintf("sub-%02d", i),
+			RunE: func(_ *cobra.Command, _ []string) error { return nil },
+		})
+	}
+
+	m := model.New(root, model.Options{})
+	// Mouse events before WindowSizeMsg must be safely ignored.
+	tm, _ := m.Update(tea.MouseWheelMsg{X: 5, Y: 5, Button: tea.MouseWheelDown})
+	m = tm.(model.Model)
+	tm, _ = m.Update(tea.MouseClickMsg{X: 5, Y: 5, Button: tea.MouseRight})
+	m = tm.(model.Model)
+
+	// Size to 80x20 so Tree, Desc, and Flags all overflow vertically.
+	tm, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 20})
+	m = tm.(model.Model)
+	tm, _ = m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "big")})
+	m = tm.(model.Model)
+
+	// Wheel down over Tree (X=5, Y=5) scrolls tree rows without changing selected command.
+	beforeTree := m.View().Content
+	tm, _ = m.Update(tea.MouseWheelMsg{X: 5, Y: 5, Button: tea.MouseWheelDown})
+	m = tm.(model.Model)
+	assert.NotEqual(t, beforeTree, m.View().Content, "wheel over Tree must scroll tree list")
+	assert.Contains(t, m.View().Content, "mycli big", "wheel scroll must not switch command")
+
+	// Wheel down over Flags (bottom-right panel, X=40, Y=13) scrolls flags list.
+	beforeFlags := m.View().Content
+	tm, _ = m.Update(tea.MouseWheelMsg{X: 40, Y: 13, Button: tea.MouseWheelDown})
+	m = tm.(model.Model)
+	assert.NotEqual(t, beforeFlags, m.View().Content, "wheel over Flags must scroll flag list")
+
+	// Wheel over Command Bar (Y=17) scrolls long command horizontally.
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	for _, r := range strings.Repeat("a", 80) {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(tea.MouseWheelMsg{X: 20, Y: 17, Button: tea.MouseWheelDown})
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "<", "wheel over overflowed Command Bar must scroll right showing '<'")
+	tm, _ = m.Update(tea.MouseWheelMsg{X: 20, Y: 17, Button: tea.MouseWheelUp})
+	m = tm.(model.Model)
+
+	// Wheel inside Help modal scrolls help content.
+	tm, _ = m.Update(key("?"))
+	m = tm.(model.Model)
+	for range 15 {
+		tm, _ = m.Update(tea.MouseWheelMsg{X: 40, Y: 10, Button: tea.MouseWheelDown})
+		m = tm.(model.Model)
+	}
+	assert.Contains(t, m.View().Content, "Mouse", "wheel inside Help modal must scroll to bottom Mouse section")
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+
+	// Wheel inside Theme Picker previews themes live.
+	tm, _ = m.Update(key("t"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(tea.MouseWheelMsg{X: 40, Y: 10, Button: tea.MouseWheelDown})
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "theme: dracula")
+	tm, _ = m.Update(tea.MouseWheelMsg{X: 40, Y: 10, Button: tea.MouseWheelUp})
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "theme: dark")
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+
+	// Wheel up over Tree and Flags restores scroll position; wheel Left/Right over Command Bar scrolls horizontally.
+	tm, _ = m.Update(tea.MouseWheelMsg{X: 5, Y: 5, Button: tea.MouseWheelUp})
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "v mycli", "wheel up over Tree must scroll back to top")
+
+	tm, _ = m.Update(tea.MouseWheelMsg{X: 40, Y: 13, Button: tea.MouseWheelUp})
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "--flag-00")
+
+	tm, _ = m.Update(tea.MouseWheelMsg{X: 20, Y: 17, Button: tea.MouseWheelRight})
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "<", "wheel right over overflowed Command Bar must scroll right")
+	tm, _ = m.Update(tea.MouseWheelMsg{X: 20, Y: 17, Button: tea.MouseWheelLeft})
+	m = tm.(model.Model)
+
+	// Click Description panel focuses ZoneDesc and wheel over Description scrolls long description text.
+	m, _ = clickAt(m, 40, 3)
+	assert.Contains(t, m.View().Content, "↑/↓: scroll", "clicking Description panel must focus ZoneDesc")
+	// Switch to Tree, highlight "big" so Description shows the 30-line Long doc, then wheel down over Description.
+	m, _ = clickAt(m, 5, 4)
+	m, _ = clickAt(m, 40, 3)
+	descBefore := m.View().Content
+	tm, _ = m.Update(tea.MouseWheelMsg{X: 40, Y: 4, Button: tea.MouseWheelDown})
+	m = tm.(model.Model)
+	assert.NotEqual(t, descBefore, m.View().Content, "wheel over Description panel must scroll viewport")
+}
+
+func TestModel_MouseEdges_ScrollbarSearchCountEditAndSmallTerminals(t *testing.T) {
+	root := &cobra.Command{Use: "my-long-cli", Short: "Long CLI"}
+	cmd := &cobra.Command{
+		Use:   "deploy",
+		Short: "Deploy service",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	cmd.Flags().StringP("name", "n", "", "service name")
+	cmd.Flags().CountP("verbosity", "v", "verbosity count")
+	cmd.Flags().Bool("dry-run", false, "dry run")
+	for i := range 20 {
+		cmd.Flags().Bool(fmt.Sprintf("extra-%02d", i), false, "extra bool")
+	}
+	root.AddCommand(cmd)
+	for i := range 25 {
+		root.AddCommand(&cobra.Command{
+			Use:  fmt.Sprintf("cmd-%02d", i),
+			RunE: func(_ *cobra.Command, _ []string) error { return nil },
+		})
+	}
+
+	findRowY := func(tb *testing.T, m model.Model, substr string) int {
+		tb.Helper()
+		for idx, ln := range strings.Split(m.View().Content, "\n") {
+			if strings.Contains(ansi.Strip(ln), substr) {
+				return idx
+			}
+		}
+		tb.Fatalf("could not find %q in rendered view", substr)
+		return -1
+	}
+
+	t.Run("scrollbar column clicks do not select tree rows or toggle flags", func(t *testing.T) {
+		m := model.New(root, model.Options{})
+		tm, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 20})
+		m = tm.(model.Model)
+		tm, _ = m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "deploy")})
+		m = tm.(model.Model)
+
+		// At 80x20: Tree outerW = int(80*0.30) = 24 -> inner cols 1..22, scrollbar at X=22, right border at X=23.
+		cmdRowY := findRowY(t, m, "cmd-00")
+		var c tea.Cmd
+		m, c = clickAt(m, 22, cmdRowY)
+		assert.Nil(t, c, "clicking Tree scrollbar column must not select row")
+		assert.Contains(t, m.View().Content, "my-long-cli deploy")
+
+		// Flags panel right border is X=79, scrollbar is X=78.
+		dryY := findRowY(t, m, "--dry-run")
+		m, _ = clickAt(m, 78, dryY)
+		assert.NotContains(t, m.View().Content, "my-long-cli deploy --dry-run", "clicking Flags scrollbar column must not toggle bool")
+	})
+
+	t.Run("flag search bar clicks, count flag clicks, and edit same-row vs click-away restore", func(t *testing.T) {
+		m := ready(root, model.Options{})
+		tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "deploy")})
+		m = tm.(model.Model)
+
+		// Set --name to "prod" first, then re-open edit, type "X", click same row (stays editing),
+		// then click outside to Tree (cancels edit and restores "prod").
+		nameY := findRowY(t, m, "--name")
+		m, _ = clickAt(m, 50, nameY)
+		m, _ = clickAt(m, 50, nameY) // 2nd click enters edit
+		for _, r := range "prod" {
+			tm, _ = m.Update(key(string(r)))
+			m = tm.(model.Model)
+		}
+		tm, _ = m.Update(key("enter"))
+		m = tm.(model.Model)
+		require.Contains(t, m.View().Content, "-n prod")
+
+		// Re-enter edit, type extra text, click same row -> remains in edit mode.
+		m, _ = clickAt(m, 50, nameY)
+		require.Contains(t, m.View().Content, "Enter/Tab: confirm")
+		tm, _ = m.Update(key("X"))
+		m = tm.(model.Model)
+		m, _ = clickAt(m, 50, nameY)
+		assert.Contains(t, m.View().Content, "Enter/Tab: confirm", "clicking the active edit row must stay in edit mode")
+
+		// Click away to Tree -> cancels edit and restores prior value "prod".
+		m, _ = clickAt(m, 2, 2)
+		assert.NotContains(t, m.View().Content, "Enter/Tab: confirm")
+		assert.Contains(t, m.View().Content, "-n prod")
+		assert.NotContains(t, m.View().Content, "-n prodX")
+
+		// Count flag (--verbosity): 1st click focuses (does not toggle/increment), 2nd click starts edit.
+		verbY := findRowY(t, m, "--verbosity")
+		m, _ = clickAt(m, 50, verbY)
+		assert.NotContains(t, m.View().Content, " -v")
+		assert.NotContains(t, m.View().Content, "Enter/Tab: confirm")
+		m, _ = clickAt(m, 50, verbY)
+		assert.Contains(t, m.View().Content, "Enter/Tab: confirm")
+		tm, _ = m.Update(key("esc"))
+		m = tm.(model.Model)
+
+		// Open Flags '/' search, filter to "dry", click search bar (stays searching),
+		// then click --dry-run row while search bar is open (toggles exact row, no off-by-one).
+		tm, _ = m.Update(key("/"))
+		m = tm.(model.Model)
+		for _, r := range "dry" {
+			tm, _ = m.Update(key(string(r)))
+			m = tm.(model.Model)
+		}
+		searchBarY := findRowY(t, m, "/ dry")
+		m, _ = clickAt(m, 50, searchBarY)
+		assert.Contains(t, m.View().Content, "Enter: apply search", "clicking search bar itself must stay in search mode")
+
+		dryY := findRowY(t, m, "[ ]")
+		m, _ = clickAt(m, 50, dryY)
+		assert.Contains(t, m.View().Content, "my-long-cli deploy --dry-run", "clicking filtered bool row while flag search bar is open must toggle it")
+		assert.NotContains(t, m.View().Content, "Enter: apply search")
+
+		// Open Flags '/' search again and click outside Flags (into Tree) -> blurs flag search.
+		tm, _ = m.Update(key("/"))
+		m = tm.(model.Model)
+		require.Contains(t, m.View().Content, "Enter: apply search")
+		m, _ = clickAt(m, 2, 2)
+		assert.NotContains(t, m.View().Content, "Enter: apply search")
+	})
+
+	t.Run("small terminals 40x20 and 30x11 keep Copy pill, tree click, and narrow header working", func(t *testing.T) {
+		for _, sz := range [][2]int{{40, 20}, {30, 11}} {
+			clip := &mockClipboard{available: true}
+			m := model.New(root, model.Options{Clipboard: clip})
+			tm, _ := m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+			m = tm.(model.Model)
+
+			// Click first child command ("cmd-00") in tree: header(0), top border(1), title(2), root(3), cmd-00(4).
+			var c tea.Cmd
+			m, c = clickAt(m, 3, 4)
+			if c != nil {
+				tm, _ = m.Update(c())
+				m = tm.(model.Model)
+			}
+			require.Contains(t, m.View().Content, "[Copy]")
+
+			// Verify every rendered line fits within terminal width.
+			for i, ln := range strings.Split(m.View().Content, "\n") {
+				assert.LessOrEqual(t, lipgloss.Width(ln), sz[0], "%dx%d line %d exceeds width", sz[0], sz[1], i)
+			}
+
+			// Click [Copy] at right edge of Command Bar inner row.
+			cmdY := findRowY(t, m, "[Copy]")
+			m, c = clickAt(m, sz[0]-3, cmdY)
+			require.NotNil(t, c)
+			tm, _ = m.Update(c())
+			m = tm.(model.Model)
+			assert.Equal(t, "my-long-cli cmd-00", clip.written)
+
+			// At 40x20 with "my-long-cli" (pill=21 cols), "theme: dark" is hidden and only "?: help " is shown.
+			if sz[0] == 40 {
+				header := strings.Split(m.View().Content, "\n")[0]
+				assert.NotContains(t, header, "theme:")
+				assert.Contains(t, header, "?: help")
+				// Clicking where theme would have been does NOT open Theme Picker.
+				m, _ = clickAt(m, 25, 0)
+				assert.NotContains(t, m.View().Content, "Select Theme")
+				// Clicking "?: help" opens Help modal.
+				m, _ = clickAt(m, 36, 0)
+				assert.Contains(t, m.View().Content, "Keyboard Shortcuts")
+			}
+		}
+	})
+}
+
+func TestModel_MouseDragSelection_AllPanelsHelpModalClampAndCopy(t *testing.T) {
+	root := &cobra.Command{Use: "mycli", Short: "My CLI"}
+	deploy := &cobra.Command{
+		Use:   "deploy",
+		Short: "Deploy service cleanly",
+		Long:  "Deploy service cleanly to target environment.\nSecond line of documentation.",
+		RunE:  func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	deploy.Flags().BoolP("verbose", "v", false, "enable verbose output")
+	deploy.Flags().StringP("name", "n", "", "deployment name")
+	root.AddCommand(deploy)
+
+	findPos := func(tb *testing.T, m model.Model, substr string) (x, y int) {
+		tb.Helper()
+		for row, ln := range strings.Split(m.View().Content, "\n") {
+			plain := ansi.Strip(ln)
+			if col := strings.Index(plain, substr); col >= 0 {
+				return lipgloss.Width(plain[:col]), row
+			}
+		}
+		tb.Fatalf("could not find %q in rendered view", substr)
+		return -1, -1
+	}
+
+	clip := &mockClipboard{available: true}
+	m := ready(root, model.Options{Clipboard: clip})
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "deploy")})
+	m = tm.(model.Model)
+	// Switch focus to Tree so Description shows command Long doc (two lines).
+	m, _ = clickAt(m, 2, 2)
+
+	// 1. Drag across Description panel and deliberately overshoot right/bottom borders:
+	// selection must clamp strictly inside Description (zero border chars, zero Flags text).
+	x, y := findPos(t, m, "Deploy service")
+	var cmd tea.Cmd
+	m, cmd = dragSelect(m, x, y, 119, 39)
+	require.NotNil(t, cmd)
+	tm, oscCmd := m.Update(cmd())
+	m = tm.(model.Model)
+	require.NotNil(t, oscCmd, "selection copy should also emit OSC 52")
+	assert.Contains(t, clip.written, "Deploy service cleanly to target environment.")
+	assert.Contains(t, clip.written, "Second line of documentation.")
+	assert.NotContains(t, clip.written, "│", "clamped selection must never include panel borders")
+	assert.NotContains(t, clip.written, "--verbose", "clamped selection must never bleed into Flags panel")
+	assert.Contains(t, m.View().Content, "✓ Selection copied")
+
+	// Esc clears selection highlight & notice without changing focus.
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+	assert.NotContains(t, m.View().Content, "✓ Selection copied")
+
+	// 2. Drag backward (right-to-left) across boolean flag "--verbose" in Flags panel:
+	// must highlight & copy "--verbose" WITHOUT toggling the bool flag!
+	clip.written = ""
+	vx, vy := findPos(t, m, "--verbose")
+	m, cmd = dragSelect(m, vx+len("--verbose")-1, vy, vx, vy)
+	require.NotNil(t, cmd)
+	tm, _ = m.Update(cmd())
+	m = tm.(model.Model)
+	assert.Equal(t, "--verbose", clip.written)
+	assert.NotContains(t, m.View().Content, "mycli deploy -v", "dragging across a bool flag must NOT toggle it")
+
+	// 3. Drag across Command Bar past [Copy] pill: must clamp before [Copy] and copy only command text.
+	clip.written = ""
+	cx, cy := findPos(t, m, "> mycli deploy")
+	m, cmd = dragSelect(m, cx+2, cy, 118, cy)
+	require.NotNil(t, cmd)
+	tm, _ = m.Update(cmd())
+	m = tm.(model.Model)
+	assert.Equal(t, "mycli deploy", clip.written)
+	assert.NotContains(t, clip.written, "[Copy]")
+
+	// 4. Drag across Tree panel: highlights & copies "deploy" without jumping focus to Flags.
+	clip.written = ""
+	tx, ty := findPos(t, m, "deploy *")
+	m, cmd = dragSelect(m, tx, ty, tx+len("deploy")-1, ty)
+	require.NotNil(t, cmd)
+	tm, _ = m.Update(cmd())
+	m = tm.(model.Model)
+	assert.Equal(t, "deploy", clip.written)
+
+	// 5. Drag inside '?' Help modal: copies shortcut text without modal borders;
+	// first Esc clears selection (keeping Help modal open), second Esc closes Help modal.
+	clip.written = ""
+	tm, _ = m.Update(key("?"))
+	m = tm.(model.Model)
+	hx, hy := findPos(t, m, "Move between commands")
+	m, cmd = dragSelect(m, hx, hy, hx+len("Move between commands")-1, hy)
+	require.NotNil(t, cmd)
+	tm, _ = m.Update(cmd())
+	m = tm.(model.Model)
+	assert.Equal(t, "Move between commands", clip.written)
+	assert.NotContains(t, clip.written, "│")
+
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "Keyboard Shortcuts", "first Esc clears selection and keeps Help open")
+	assert.NotContains(t, m.View().Content, "✓ Selection copied")
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+	assert.NotContains(t, m.View().Content, "Keyboard Shortcuts", "second Esc closes Help modal")
+
+	// 6. Drag across blank empty whitespace inside Tree panel: copies nothing.
+	clip.written = ""
+	_, cmd = dragSelect(m, 5, 25, 20, 26)
+	assert.Nil(t, cmd, "whitespace-only selection must not copy")
+	assert.Empty(t, clip.written)
+
+	// 7. Unavailable clipboard falls back directly to OSC 52 with honest notice.
+	noClip := &mockClipboard{available: false}
+	m2 := ready(root, model.Options{Clipboard: noClip})
+	tm, _ = m2.Update(tree.CommandSelectedMsg{Node: findNode(t, root, "deploy")})
+	m2 = tm.(model.Model)
+	cx2, cy2 := findPos(t, m2, "> mycli deploy")
+	m2, cmd = dragSelect(m2, cx2+2, cy2, cx2+2+len("mycli deploy")-1, cy2)
+	require.NotNil(t, cmd)
+	assert.Contains(t, m2.View().Content, "Selection sent (OSC 52)")
 }

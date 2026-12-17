@@ -84,6 +84,18 @@ var helpSections = []helpSection{
 			{"Home/0, End/$", "Jump to start / end of command"},
 		},
 	},
+	{
+		title: "Mouse",
+		entries: []helpEntry{
+			{"Click panel", "Focus Commands, Description, Flags, or Command Bar"},
+			{"Click command", "Select runnable command or toggle group expand/collapse"},
+			{"Click flag / arg", "Focus input, toggle bool immediately, or click again to edit"},
+			{"Click [Copy]", "Copy the assembled command (or re-copy on status badge)"},
+			{"Click header badges", "Open Theme Picker (theme: ...) or Help (?: help)"},
+			{"Scroll wheel", "Scroll hovered panel, Command Bar, or open modal"},
+			{"Click & drag", "Highlight and auto-copy text inside any panel or Help modal"},
+		},
+	},
 }
 
 func (m *Model) openHelp() {
