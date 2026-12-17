@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Auto dark/light theme detection, interactive theme picker popup, and help modal:
+  - Automatically queries terminal background luminance (`tea.RequestBackgroundColor`)
+    when neither `WithThemeName`/`WithLightTheme` nor `--theme` is specified,
+    switching to the built-in `light` theme on light terminals.
+  - Press `t` outside text/search inputs to open a centered theme picker modal
+    showing all registered presets with live preview while scrolling (`Enter`
+    confirms, `Esc`/`t`/`q` cancels and restores the prior theme; active theme
+    shown in the header bar and `t: theme` hinted in the footer).
+  - Press `?` to open a centered, scrollable keyboard shortcuts help modal
+    overlay (`Esc`/`?`/`Enter`/`q` to close).
 - Fuzzy search and quick filters: press `/` in the Commands panel to live-filter
   commands by name, path, aliases, or short description (auto-expanding matching
   branches; `Enter` keeps the filter active until `Esc` clears it), and press

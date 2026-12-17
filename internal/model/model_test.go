@@ -3,6 +3,7 @@ package model_test
 import (
 	"errors"
 	"fmt"
+	"image/color"
 	"strings"
 	"testing"
 
@@ -14,6 +15,7 @@ import (
 
 	"github.com/oakwood-commons/cobra-explorer/internal/clipboard"
 	"github.com/oakwood-commons/cobra-explorer/internal/model"
+	"github.com/oakwood-commons/cobra-explorer/internal/theme"
 	"github.com/oakwood-commons/cobra-explorer/internal/tree"
 )
 
@@ -111,9 +113,15 @@ func TestNew_BinaryNameOverride(t *testing.T) {
 	assert.Equal(t, "custom status", exitMsg.Command)
 }
 
-func TestInit_ReturnsNil(t *testing.T) {
-	m := model.New(fixtureRoot(), model.Options{})
-	assert.Nil(t, m.Init())
+func TestInit_RequestsBackgroundColorUnlessThemeSet(t *testing.T) {
+	autoModel := model.New(fixtureRoot(), model.Options{})
+	assert.NotNil(t, autoModel.Init(), "Init should request terminal background color when no theme is set")
+
+	explicitModel := model.New(fixtureRoot(), model.Options{
+		Theme:    theme.Light(),
+		ThemeSet: true,
+	})
+	assert.Nil(t, explicitModel.Init(), "Init must not request background color when a theme was explicitly set")
 }
 
 func TestView_BeforeReady(t *testing.T) {
@@ -1652,4 +1660,332 @@ func TestModel_FlagSearchEscCancelsAndPositionalArgsFilter(t *testing.T) {
 	m = tm.(model.Model)
 	assert.Contains(t, m.View().Content, "<source>")
 	assert.NotContains(t, m.View().Content, "--force")
+}
+
+func TestModel_AutoBackgroundColorDetection(t *testing.T) {
+	lightBG := tea.BackgroundColorMsg{Color: color.RGBA{R: 255, G: 255, B: 255, A: 255}}
+	darkBG := tea.BackgroundColorMsg{Color: color.RGBA{R: 16, G: 16, B: 20, A: 255}}
+
+	t.Run("switches to light theme on light terminal background", func(t *testing.T) {
+		m := ready(fixtureRoot(), model.Options{})
+		require.Contains(t, m.View().Content, "theme: dark")
+
+		tm, _ := m.Update(lightBG)
+		m = tm.(model.Model)
+		assert.Contains(t, m.View().Content, "theme: light")
+	})
+
+	t.Run("stays dark on dark terminal background", func(t *testing.T) {
+		m := ready(fixtureRoot(), model.Options{})
+		tm, _ := m.Update(darkBG)
+		m = tm.(model.Model)
+		assert.Contains(t, m.View().Content, "theme: dark")
+	})
+
+	t.Run("respects explicit ThemeSet option", func(t *testing.T) {
+		drac, ok := theme.Get("dracula")
+		require.True(t, ok)
+		m := ready(fixtureRoot(), model.Options{Theme: drac, ThemeSet: true})
+		tm, _ := m.Update(lightBG)
+		m = tm.(model.Model)
+		assert.Contains(t, m.View().Content, "theme: dracula")
+	})
+
+	t.Run("manual theme selection locks out late BackgroundColorMsg", func(t *testing.T) {
+		m := ready(fixtureRoot(), model.Options{})
+		tm, _ := m.Update(key("t")) // open theme picker (cursor on dark)
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("j")) // preview dracula
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("enter")) // confirm dracula
+		m = tm.(model.Model)
+		require.Contains(t, m.View().Content, "theme: dracula")
+
+		tm, _ = m.Update(lightBG)
+		m = tm.(model.Model)
+		assert.Contains(t, m.View().Content, "theme: dracula")
+	})
+
+	t.Run("BackgroundColorMsg before WindowSizeMsg applies light theme", func(t *testing.T) {
+		m := model.New(fixtureRoot(), model.Options{})
+		tm, _ := m.Update(lightBG)
+		m = tm.(model.Model)
+		tm, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+		m = tm.(model.Model)
+		assert.Contains(t, m.View().Content, "theme: light")
+	})
+}
+
+func TestModel_ThemePickerModal(t *testing.T) {
+	names := theme.Names()
+	require.GreaterOrEqual(t, len(names), 2)
+
+	m := ready(fixtureRoot(), model.Options{})
+	// Footer advertises the 't: theme' shortcut in normal modes.
+	assert.Contains(t, m.View().Content, "t: theme")
+
+	// Select deploy and set a flag value so we verify theme selection preserves state.
+	tm, _ := m.Update(tree.CommandSelectedMsg{Node: findNode(t, fixtureRoot(), "deploy")})
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "t: theme")
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	// While editing a flag, 't' and '?' must type literally instead of opening modals.
+	for _, r := range "t?" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	assert.NotContains(t, m.View().Content, "Select Theme")
+	assert.NotContains(t, m.View().Content, "Keyboard Shortcuts")
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	require.Contains(t, m.View().Content, "-n 't?'")
+
+	// Capital 'T' does nothing (no longer bound).
+	tm, _ = m.Update(key("T"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "theme: dark")
+	assert.NotContains(t, m.View().Content, "Select Theme")
+
+	// Press 't' to open the Theme Picker modal; lists registered themes & previews live on scroll.
+	tm, _ = m.Update(key("t"))
+	m = tm.(model.Model)
+	view := m.View().Content
+	assert.Contains(t, view, "Select Theme")
+	assert.Contains(t, view, "Enter: select theme")
+	for _, name := range names {
+		assert.Contains(t, view, name)
+	}
+
+	// Scroll down to dracula (live preview updates header immediately) then cancel with Esc -> restores dark.
+	tm, _ = m.Update(key("j"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "theme: dracula")
+	assert.Contains(t, m.View().Content, "-n 't?'", "live preview must preserve entered flag values")
+
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+	assert.NotContains(t, m.View().Content, "Select Theme")
+	assert.Contains(t, m.View().Content, "theme: dark", "Esc must cancel preview and restore prior theme")
+
+	// Reopen, jump to bottom ('G') and cancel with 'q' (must NOT quit) and 't' -> restores dark.
+	for _, cancelKey := range []string{"q", "t"} {
+		tm, _ = m.Update(key("t"))
+		m = tm.(model.Model)
+		tm, _ = m.Update(key("G"))
+		m = tm.(model.Model)
+		require.Contains(t, m.View().Content, "theme: "+names[len(names)-1])
+		tm, cmd := m.Update(key(cancelKey))
+		m = tm.(model.Model)
+		assert.Nil(t, cmd, "%q inside theme picker must cancel, not quit", cancelKey)
+		assert.NotContains(t, m.View().Content, "Select Theme")
+		assert.Contains(t, m.View().Content, "theme: dark")
+	}
+
+	// Reopen, preview light, and confirm with Enter -> keeps light theme.
+	tm, _ = m.Update(key("t"))
+	m = tm.(model.Model)
+	lightIdx := 0
+	for i, n := range names {
+		if n == "light" {
+			lightIdx = i
+			break
+		}
+	}
+	for range lightIdx {
+		tm, _ = m.Update(key("j"))
+		m = tm.(model.Model)
+	}
+	// Check light-theme background fill inside the open modal (no unstyled reset gaps on content rows).
+	for _, ln := range strings.Split(m.View().Content, "\n") {
+		if strings.Contains(ln, "Default dark theme") {
+			assert.Contains(t, ln, "48;5;231", "theme picker row padding must carry light theme background")
+		}
+	}
+	tm, _ = m.Update(key("enter"))
+	m = tm.(model.Model)
+	assert.NotContains(t, m.View().Content, "Select Theme")
+	assert.Contains(t, m.View().Content, "theme: light")
+
+	// While in flag '/' search, 't' and '?' type into the search box instead of opening modals.
+	tm, _ = m.Update(key("/"))
+	m = tm.(model.Model)
+	for _, r := range "t?" {
+		tm, _ = m.Update(key(string(r)))
+		m = tm.(model.Model)
+	}
+	assert.NotContains(t, m.View().Content, "Select Theme")
+	assert.NotContains(t, m.View().Content, "Keyboard Shortcuts")
+	tm, _ = m.Update(key("esc"))
+	m = tm.(model.Model)
+
+	// While in tree '/' search, 't' and '?' type into the search box instead of opening modals.
+	tm, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift}) // back to Tree
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("/"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("t"))
+	m = tm.(model.Model)
+	tm, _ = m.Update(key("?"))
+	m = tm.(model.Model)
+	assert.NotContains(t, m.View().Content, "Select Theme")
+	assert.NotContains(t, m.View().Content, "Keyboard Shortcuts")
+
+	// Narrow (40x20) and hard-minimum (30x11) bounds check with theme picker open.
+	for _, sz := range [][2]int{{40, 20}, {30, 11}} {
+		bm := model.New(fixtureRoot(), model.Options{})
+		btm, _ := bm.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		bm = btm.(model.Model)
+		btm, _ = bm.Update(key("t"))
+		bm = btm.(model.Model)
+		out := bm.View().Content
+		assert.Contains(t, out, "Select Theme")
+		lines := strings.Split(out, "\n")
+		assert.Equal(t, sz[1], len(lines))
+		for i, ln := range lines {
+			assert.LessOrEqual(t, lipgloss.Width(ln), sz[0], "line %d exceeds %d cols", i, sz[0])
+		}
+	}
+}
+
+func TestModel_HeaderBarFallbacks(t *testing.T) {
+	t.Run("narrow terminal falls back to short ?: help indicator", func(t *testing.T) {
+		m := model.New(fixtureRoot(), model.Options{BinaryName: "my-long-cli-tool"})
+		tm, _ := m.Update(tea.WindowSizeMsg{Width: 40, Height: 20})
+		m = tm.(model.Model)
+		header := strings.Split(m.View().Content, "\n")[0]
+		assert.Contains(t, header, "?: help")
+		assert.NotContains(t, header, "theme:")
+		assert.LessOrEqual(t, lipgloss.Width(header), 40)
+	})
+
+	t.Run("very long binary name omits right metadata without overflowing", func(t *testing.T) {
+		m := model.New(fixtureRoot(), model.Options{BinaryName: "extremely-long-enterprise-cli-binary"})
+		tm, _ := m.Update(tea.WindowSizeMsg{Width: 36, Height: 20})
+		m = tm.(model.Model)
+		header := strings.Split(m.View().Content, "\n")[0]
+		assert.NotContains(t, header, "?: help")
+		assert.LessOrEqual(t, lipgloss.Width(header), 36)
+	})
+
+	t.Run("unnamed custom theme omits theme label and keeps ?: help", func(t *testing.T) {
+		unnamed := theme.Default()
+		unnamed.Name = ""
+		m := ready(fixtureRoot(), model.Options{Theme: unnamed, ThemeSet: true})
+		header := strings.Split(m.View().Content, "\n")[0]
+		assert.NotContains(t, header, "theme:")
+		assert.Contains(t, header, "?: help")
+	})
+}
+
+func TestModel_HelpModal_ToggleScrollThemeAndBounds(t *testing.T) {
+	m := ready(fixtureRoot(), model.Options{})
+
+	// '?' opens the Keyboard Shortcuts overlay.
+	tm, _ := m.Update(key("?"))
+	m = tm.(model.Model)
+	view := m.View().Content
+	assert.Contains(t, view, "Keyboard Shortcuts")
+	assert.Contains(t, view, "Commands Tree")
+	assert.Contains(t, view, "Flags & Arguments")
+	assert.Contains(t, view, "?/Esc/Enter/q: close help")
+
+	// Resize to a short 80x16 terminal while help is open so content overflows
+	// vertically, then verify G scrolls down to Command Bar and g returns to Global.
+	tm, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 16})
+	m = tm.(model.Model)
+	topView := m.View().Content
+	assert.Contains(t, topView, "Global")
+	assert.NotContains(t, topView, "Command Bar", "short help viewport should require scrolling to see Command Bar")
+
+	tm, _ = m.Update(key("G"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "Command Bar", "G must scroll help modal to bottom")
+
+	tm, _ = m.Update(key("g"))
+	m = tm.(model.Model)
+	assert.Contains(t, m.View().Content, "Global", "g must scroll help modal back to top")
+
+	// Additional scroll keys work while help is open.
+	for _, k := range []string{"j", "d", "k", "u"} {
+		tm, _ = m.Update(key(k))
+		m = tm.(model.Model)
+	}
+	tm, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = tm.(model.Model)
+
+	// Verify trailing cells to the right of text inside the help modal keep the
+	// active theme's background color uninterrupted (no mid-line background reset
+	// \x1b[49m or \x1b[m before the modal's right border).
+	lightM := ready(fixtureRoot(), model.Options{Theme: theme.Light(), ThemeSet: true})
+	ltm, _ := lightM.Update(key("?"))
+	lightM = ltm.(model.Model)
+	foundRow := false
+	for _, ln := range strings.Split(lightM.View().Content, "\n") {
+		if idx := strings.Index(ln, "Move between commands"); idx >= 0 {
+			foundRow = true
+			assert.Contains(t, ln[:idx], "48;5;231", "help row must activate light background before text")
+			tail := ln[idx+len("Move between commands"):]
+			// Strip only the final end-of-line reset; nothing inside the row may reset bg.
+			tailBody := strings.TrimSuffix(tail, "\x1b[m")
+			assert.NotContains(t, tailBody, "\x1b[49m", "trailing modal space must not reset background")
+			assert.NotContains(t, tailBody, "\x1b[m", "trailing modal space must not emit full SGR reset")
+			assert.NotContains(t, tailBody, "\x1b[0m", "trailing modal space must not emit full SGR reset")
+		}
+	}
+	require.True(t, foundRow, "expected help row in rendered view")
+
+	// 'q' closes help without quitting the application.
+	tm, cmd := m.Update(key("q"))
+	m = tm.(model.Model)
+	assert.Nil(t, cmd, "'q' while help modal is open must close help, not quit")
+	assert.NotContains(t, m.View().Content, "Keyboard Shortcuts")
+
+	// Reopen and verify Esc, Enter, and '?' each close cleanly.
+	for _, closeKey := range []string{"esc", "enter", "?"} {
+		tm, _ = m.Update(key("?"))
+		m = tm.(model.Model)
+		require.Contains(t, m.View().Content, "Keyboard Shortcuts")
+		tm, _ = m.Update(key(closeKey))
+		m = tm.(model.Model)
+		assert.NotContains(t, m.View().Content, "Keyboard Shortcuts", "closing with %q failed", closeKey)
+	}
+
+	// Ctrl+C still quits even while help modal is open.
+	tm, _ = m.Update(key("?"))
+	m = tm.(model.Model)
+	_, cmd = m.Update(key("ctrl+c"))
+	require.NotNil(t, cmd)
+	assert.IsType(t, tea.QuitMsg{}, cmd())
+
+	// Bounds checks on narrow (40x20) and hard-minimum (30x11) terminals across opaque + transparent themes.
+	termTheme, ok := theme.Get("terminal")
+	require.True(t, ok)
+	termLightTheme, ok := theme.Get("terminal-light")
+	require.True(t, ok)
+	for _, tc := range []struct {
+		name string
+		opts model.Options
+		w, h int
+	}{
+		{"dark 40x20", model.Options{}, 40, 20},
+		{"dark 30x11", model.Options{}, 30, 11},
+		{"terminal 80x24", model.Options{Theme: termTheme, ThemeSet: true}, 80, 24},
+		{"terminal-light 30x11", model.Options{Theme: termLightTheme, ThemeSet: true}, 30, 11},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bm := model.New(fixtureRoot(), tc.opts)
+			btm, _ := bm.Update(tea.WindowSizeMsg{Width: tc.w, Height: tc.h})
+			bm = btm.(model.Model)
+			btm, _ = bm.Update(key("?"))
+			bm = btm.(model.Model)
+			out := bm.View().Content
+			assert.Contains(t, out, "Keyboard Shortcuts")
+			lines := strings.Split(out, "\n")
+			assert.Equal(t, tc.h, len(lines), "rendered height must equal terminal height")
+			for i, ln := range lines {
+				assert.LessOrEqual(t, lipgloss.Width(ln), tc.w, "line %d exceeds %d cols", i, tc.w)
+			}
+		})
+	}
 }

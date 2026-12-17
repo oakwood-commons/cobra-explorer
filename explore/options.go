@@ -25,8 +25,9 @@ func WithBinaryName(name string) Option {
 }
 
 // WithThemeName selects a registered theme preset by name (for example
-// "dark", "light", "dracula", or "nord"). Unknown names fall back to the
-// default dark theme. Additional presets can be registered by contributors.
+// "dark", "light", "dracula", or "nord"). Unknown names fall back to automatic
+// terminal background detection (defaulting to "dark"). Additional presets can
+// be registered by contributors.
 func WithThemeName(name string) Option {
 	return func(c *config) {
 		c.themeName = name

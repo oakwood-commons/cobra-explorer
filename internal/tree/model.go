@@ -62,6 +62,13 @@ func (m Model) SetFocused(focused bool) Model {
 	return m
 }
 
+// SetTheme updates the active visual theme for the tree and its inline search input.
+func (m Model) SetTheme(th theme.Theme) Model {
+	m.theme = th
+	search.ApplyTheme(&m.searchInput, th)
+	return m
+}
+
 // Cursor returns the currently highlighted node (nil when a filter has zero matches).
 func (m Model) Cursor() *CommandNode {
 	return m.cursor
