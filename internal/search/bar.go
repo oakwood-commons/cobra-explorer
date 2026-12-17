@@ -14,6 +14,12 @@ func NewInput(placeholder string, th theme.Theme) textinput.Model {
 	ti.Placeholder = placeholder
 	ti.SetVirtualCursor(true)
 	ti.KeyMap.Paste.SetEnabled(false)
+	ApplyTheme(&ti, th)
+	return ti
+}
+
+// ApplyTheme updates the colors of an existing search textinput to match th.
+func ApplyTheme(ti *textinput.Model, th theme.Theme) {
 	st := textinput.StyleState{
 		Text:        th.Body,
 		Placeholder: th.Dim,
@@ -29,7 +35,6 @@ func NewInput(placeholder string, th theme.Theme) textinput.Model {
 			Blink: false,
 		},
 	})
-	return ti
 }
 
 // RenderBar renders a 1-row themed "/ <input>" search prompt fitted to width.

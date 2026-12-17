@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/oakwood-commons/cobra-explorer/internal/search"
+	"github.com/oakwood-commons/cobra-explorer/internal/theme"
 )
 
 func TestMatch_EmptyQueryMatchesEverything(t *testing.T) {
@@ -83,4 +84,13 @@ func TestMatchSubstring(t *testing.T) {
 
 	ok, _ = search.MatchSubstring("", "anything")
 	assert.True(t, ok)
+}
+
+func TestApplyTheme(t *testing.T) {
+	ti := search.NewInput("search...", theme.Default())
+	darkBar := search.RenderBar(ti, 30, theme.Default())
+
+	search.ApplyTheme(&ti, theme.Light())
+	lightBar := search.RenderBar(ti, 30, theme.Light())
+	assert.NotEqual(t, darkBar, lightBar, "ApplyTheme must update search bar textinput styles")
 }

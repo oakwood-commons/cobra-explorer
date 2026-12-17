@@ -146,7 +146,7 @@ explore.NewCommand(rootCmd,
 | Option | Description | Default |
 |--------|-------------|---------|
 | `WithBinaryName(name)` | Override the binary name shown in the TUI and emitted in built commands | Root command name |
-| `WithThemeName(name)` | Select a theme preset by name (unknown names fall back to the default) | `"dark"` |
+| `WithThemeName(name)` | Select a theme preset by name (unknown names fall back to the default) | Auto (`"light"` on light terminals, else `"dark"`) |
 | `WithLightTheme()` | Use the built-in light theme (shorthand for `WithThemeName("light")`) | — |
 | `WithShowHidden(bool)` | Show hidden commands in the tree | `false` |
 
@@ -177,11 +177,15 @@ mycli explore --theme dracula
 ```
 
 Whatever theme the developer configures with `WithThemeName` (or
-`WithLightTheme`) acts as the **default**. When a user passes `--theme`, their
-choice **overrides** that default for the session; if they omit the flag, the
-developer's configured theme is used. Passing an unknown theme name returns an
-error listing the valid names, and shell completion suggests the available
-presets.
+`WithLightTheme`) acts as the **default** (when neither is configured, the
+explorer detects terminal background luminance automatically and switches to
+`light` on light terminals, defaulting to `dark`). When a user passes
+`--theme`, their choice **overrides** that default for the session; if they omit
+the flag, the developer's configured theme (or auto-detected default) is used.
+Users can also press `t` inside the TUI to open an interactive theme picker
+popup with live preview across all registered presets. Passing an unknown theme
+name returns an error listing the valid names, and shell completion suggests
+the available presets.
 
 To see the available themes, use the `--list-themes` flag:
 
@@ -209,8 +213,11 @@ only the focused zone responds to arrow keys and `Enter`.
 | Key | Context | Action |
 |-----|---------|--------|
 | `Tab` / `Shift+Tab` | Global | Cycle focus forward / backward between zones |
-| `Ctrl+C` | Global | Quit without emitting a command (also while editing a flag) |
-| `q` | Global | Quit (typed into the field instead while editing a flag) |
+| `t` | Global | Open the interactive color theme picker popup (live preview on `↑`/`↓`, `Enter` to select, `Esc`/`t`/`q` to cancel) |
+| `?` | Global | Open / close the keyboard shortcuts help overlay |
+| `↑`/`k`, `↓`/`j`, `u`/`d`, `g`/`G` | Help modal | Scroll help content (`?`/`Esc`/`Enter`/`q` closes help) |
+| `Ctrl+C` | Global | Quit without emitting a command (also while editing a flag or viewing a modal) |
+| `q` | Global | Quit (typed into the field while editing/searching; closes the help/theme modal when open) |
 | `↑`/`k`, `↓`/`j` | Tree | Move between commands |
 | `→`/`l` | Tree | Expand and descend into subcommands |
 | `←`/`h` | Tree | Collapse, or go to parent if already collapsed |

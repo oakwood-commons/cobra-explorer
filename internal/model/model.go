@@ -79,6 +79,19 @@ type Model struct {
 	clip     clipboard.Clipboard
 	ly       layout.Layout
 	theme    theme.Theme
+	themeSet bool // true once a theme is explicitly configured, auto-detected, or cycled
+
+	// Help modal overlay (? key).
+	showHelp bool
+	helpVP   viewport.Model
+
+	// Theme picker modal overlay (t key).
+	pickingTheme bool
+	themeNames   []string
+	themeCursor  int
+	themeScroll  int
+	preTheme     theme.Theme
+	preThemeSet  bool
 
 	// Current command state.
 	built         *builder.BuiltCommand
@@ -165,10 +178,12 @@ func New(root *cobra.Command, opts Options) Model {
 		treeRoot:          treeRoot,
 		treeM:             tree.NewModel(treeRoot, th).SetFocused(true),
 		descVP:            viewport.New(viewport.WithWidth(80), viewport.WithHeight(10)),
+		helpVP:            viewport.New(viewport.WithWidth(60), viewport.WithHeight(20)),
 		flagSearchInput:   search.NewInput("search flags...", th),
 		preFlagSearchRaw:  -1,
 		clip:              clip,
 		theme:             th,
+		themeSet:          opts.ThemeSet,
 		binaryName:        binaryName,
 		showHidden:        opts.ShowHidden,
 		zone:              ZoneTree,
@@ -182,7 +197,12 @@ func New(root *cobra.Command, opts Options) Model {
 	return m
 }
 
-func (m Model) Init() tea.Cmd { return nil }
+func (m Model) Init() tea.Cmd {
+	if !m.themeSet {
+		return tea.RequestBackgroundColor
+	}
+	return nil
+}
 
 // Update handles messages.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -194,9 +214,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.ready = true
 		return m, nil
 
+	case tea.BackgroundColorMsg:
+		if !m.themeSet && !m.pickingTheme {
+			if !msg.IsDark() {
+				m.applyTheme(theme.Light())
+			}
+			m.themeSet = true
+		}
+		return m, nil
+
 	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
+		}
+		if m.showHelp {
+			return m.handleHelp(msg)
+		}
+		if m.pickingTheme {
+			return m.handleThemePicker(msg)
 		}
 		// While a flag is being edited or a search prompt is open, every other
 		// key belongs to the active input so global shortcuts like "q" or Tab
@@ -218,6 +253,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "shift+tab":
 			m.cycleZone(-1)
+			return m, nil
+		case "t":
+			m.openThemePicker()
+			return m, nil
+		case "?":
+			m.openHelp()
 			return m, nil
 		}
 		switch m.zone {
@@ -789,6 +830,30 @@ func (m *Model) reflow() {
 	m.descVP.SetHeight(layout.ContentRows(m.ly.DescInnerH))
 	m.descSubject = ""
 	m.syncDescViewport()
+	if m.showHelp {
+		m.syncHelpViewport()
+	}
+	if m.pickingTheme {
+		m.clampThemePickerScroll()
+	}
+}
+
+// applyTheme switches the active theme across every panel, search bar, input
+// widget, and viewport in place.
+func (m *Model) applyTheme(th theme.Theme) {
+	m.theme = th
+	m.treeM = m.treeM.SetTheme(th)
+	m.descVP.Style = th.Body
+	search.ApplyTheme(&m.flagSearchInput, th)
+	if len(m.argInputs) > 0 || len(m.flagInputs) > 0 {
+		labelW := flaginput.ComputeLabelWidth(m.argInputs, m.flagInputs)
+		flaginput.ApplyStyle(th, labelW, m.argInputs, m.flagInputs)
+	}
+	m.descSubject = ""
+	m.syncDescViewport()
+	if m.showHelp {
+		m.syncHelpViewport()
+	}
 }
 
 // --- Zone management ---
@@ -1009,7 +1074,14 @@ func (m Model) View() tea.View {
 	footer := m.footerBar()
 
 	view := lipgloss.JoinVertical(lipgloss.Left, header, body, cmdBar, footer)
-	return newAltView(m.theme.Base.Width(m.width).Height(m.height).Render(view))
+	screen := m.theme.Base.Width(m.width).Height(m.height).Render(view)
+	switch {
+	case m.showHelp:
+		screen = m.renderHelpOverlay(screen)
+	case m.pickingTheme:
+		screen = m.renderThemeOverlay(screen)
+	}
+	return newAltView(screen)
 }
 
 func (m Model) footerBar() string {
@@ -1027,15 +1099,37 @@ func (m Model) footerBar() string {
 	return style.Width(m.width).Render(text)
 }
 
-// headerBar renders the title pill filled to the full terminal width so the
-// theme background covers the whole header row.
+// headerBar renders the title pill on the left and a subtle theme/help status
+// indicator on the right, filled to the full terminal width with the theme's
+// surface background.
 func (m Model) headerBar() string {
 	pill := m.theme.Title.Render(" " + m.binaryName + " explore ")
-	if m.width > 0 && lipgloss.Width(pill) > m.width {
-		pill = ansi.Truncate(pill, m.width, "")
+	if m.width <= 0 {
+		return pill
 	}
-	return lipgloss.PlaceHorizontal(m.width, lipgloss.Left, pill,
-		lipgloss.WithWhitespaceStyle(m.theme.Whitespace))
+	if lipgloss.Width(pill) >= m.width {
+		return ansi.Truncate(pill, m.width, "")
+	}
+
+	pillW := lipgloss.Width(pill)
+	var meta string
+	shortMeta := m.theme.Dim.Render("?: help ")
+	if m.theme.Name != "" {
+		fullMeta := m.theme.Dim.Render("theme: " + m.theme.Name + "  ?: help ")
+		if pillW+2+lipgloss.Width(fullMeta) <= m.width {
+			meta = fullMeta
+		}
+	}
+	if meta == "" && pillW+2+lipgloss.Width(shortMeta) <= m.width {
+		meta = shortMeta
+	}
+
+	if meta == "" {
+		return lipgloss.PlaceHorizontal(m.width, lipgloss.Left, pill,
+			lipgloss.WithWhitespaceStyle(m.theme.Whitespace))
+	}
+	gap := m.width - pillW - lipgloss.Width(meta)
+	return pill + m.theme.Whitespace.Render(strings.Repeat(" ", gap)) + meta
 }
 
 // borderedPanel sizes content to exact inner dimensions, then wraps in a border.
@@ -1451,6 +1545,12 @@ func windowText(s string, scroll, width int) string {
 }
 
 func (m Model) footerHints() string {
+	if m.showHelp {
+		return "↑/↓: scroll  │  ?/Esc/Enter/q: close help  │  Ctrl+C: quit"
+	}
+	if m.pickingTheme {
+		return "↑/↓: preview  │  Enter: select theme  Esc/t/q: cancel  │  Ctrl+C: quit"
+	}
 	if m.treeM.IsSearching() || m.flagSearching {
 		return "Type to search  │  ↑/↓: navigate  Enter: apply search  Esc: cancel search  │  Ctrl+C: quit"
 	}
@@ -1458,27 +1558,28 @@ func (m Model) footerHints() string {
 		return "Enter/Tab: confirm  │  Esc: cancel  │  Ctrl+C: quit"
 	}
 	common := "Tab: next zone"
+	global := "  │  t: theme  q: quit"
 	switch m.zone {
 	case ZoneTree:
 		if m.treeM.HasFilter() {
-			return common + "  │  ↑/↓: navigate  /: search  Esc: clear search  │  q: quit"
+			return common + "  │  ↑/↓: navigate  /: search  Esc: clear search" + global
 		}
-		return common + "  │  ↑/↓: navigate  ←/→: collapse/expand  /: search  │  q: quit"
+		return common + "  │  ↑/↓: navigate  ←/→: collapse/expand  /: search" + global
 	case ZoneDesc:
-		return common + "  │  ↑/↓: scroll  │  q: quit"
+		return common + "  │  ↑/↓: scroll" + global
 	case ZoneFlags:
 		switch {
 		case m.flagQuery != "":
-			return common + "  │  ↑/↓: navigate  Enter: edit  /: search  i: local  r: required  Esc: clear search  │  q: quit"
+			return common + "  │  ↑/↓: navigate  Enter: edit  /: search  i: local  r: required  Esc: clear search" + global
 		case m.hideInherited || m.requiredOnly:
-			return common + "  │  ↑/↓: navigate  Enter: edit  /: search  i: local  r: required  Esc: clear filters  │  q: quit"
+			return common + "  │  ↑/↓: navigate  Enter: edit  /: search  i: local  r: required  Esc: clear filters" + global
 		default:
-			return common + "  │  ↑/↓: navigate  Enter: edit  /: search  i: local  r: required  │  q: quit"
+			return common + "  │  ↑/↓: navigate  Enter: edit  /: search  i: local  r: required" + global
 		}
 	case ZoneCommand:
-		return common + "  │  c: copy  Enter: paste  ←/→: scroll  │  q: quit"
+		return common + "  │  c: copy  Enter: paste  ←/→: scroll" + global
 	}
-	return common + "  │  q: quit"
+	return common + global
 }
 
 // ExitCommand returns the command string from exit, or empty.

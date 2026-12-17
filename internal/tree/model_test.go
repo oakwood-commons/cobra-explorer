@@ -333,3 +333,13 @@ func TestModel_SearchProseRequiresSubstringAndSingleTokenDoesNotMatchDescendants
 	// Only root -> run should appear (not unrelated children server/worker).
 	assert.Equal(t, 2, m.TotalCount())
 }
+
+func TestModel_SetTheme(t *testing.T) {
+	m := tree.NewModel(searchTreeRoot(), theme.Default()).SetSize(40, 10)
+	darkView := m.View()
+	darkSearch := m.SearchView(40)
+
+	m = m.SetTheme(theme.Light())
+	assert.NotEqual(t, darkView, m.View(), "SetTheme must re-render tree rows in the new theme")
+	assert.NotEqual(t, darkSearch, m.SearchView(40), "SetTheme must re-theme the inline search input")
+}
