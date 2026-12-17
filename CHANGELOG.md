@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Mouse support (`tea.MouseModeCellMotion`): click panels to focus, click tree
+  commands to select or toggle group expansion, single-click boolean flags to
+  toggle (click an already-focused non-bool input to edit), click the Command
+  Bar `[Copy]` pill or header `theme:` / `?: help` badges, click outside modals
+  to dismiss, click-and-drag inside any panel or the Help modal to highlight and
+  auto-copy text (clamped cleanly to panel interiors, never copying borders), and
+  scroll any hovered panel, Command Bar, or modal with the mouse wheel.
 - Auto dark/light theme detection, interactive theme picker popup, and help modal:
   - Automatically queries terminal background luminance (`tea.RequestBackgroundColor`)
     when neither `WithThemeName`/`WithLightTheme` nor `--theme` is specified,

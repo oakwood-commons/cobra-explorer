@@ -93,6 +93,11 @@ type Model struct {
 	preTheme     theme.Theme
 	preThemeSet  bool
 
+	// Click-and-drag text selection state.
+	sel           textSelection
+	selCopyNotice string
+	selCopyErr    bool
+
 	// Current command state.
 	built         *builder.BuiltCommand
 	argSpecs      []tree.ArgInfo
@@ -210,6 +215,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		m.sel.clear()
+		m.selCopyNotice = ""
+		m.selCopyErr = false
 		m.reflow()
 		m.ready = true
 		return m, nil
@@ -226,6 +234,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
+		}
+		m.selCopyNotice = ""
+		m.selCopyErr = false
+		if m.sel.active && msg.String() == "esc" {
+			m.sel.clear()
+			return m, nil
+		}
+		if m.sel.active || m.sel.pressing {
+			m.sel.clear()
 		}
 		if m.showHelp {
 			return m.handleHelp(msg)
@@ -271,6 +288,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case ZoneCommand:
 			return m.handleCmd(msg)
 		}
+
+	case tea.MouseClickMsg:
+		return m.handleMouseClick(msg)
+
+	case tea.MouseMotionMsg:
+		return m.handleMouseMotion(msg)
+
+	case tea.MouseReleaseMsg:
+		return m.handleMouseRelease(msg)
+
+	case tea.MouseWheelMsg:
+		return m.handleMouseWheel(msg)
+
+	case selectionCopyResultMsg:
+		return m.handleSelectionCopyResult(msg)
 
 	case tea.PasteMsg:
 		switch {
@@ -603,6 +635,21 @@ func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.clampCmdScroll()
 		m.syncDescViewport()
 	case "esc":
+		m.cancelFlagEdit()
+	default:
+		fi = fi.HandleKey(msg)
+		m.setInputAt(rawIdx, fi)
+		m.refreshEditErr(fi)
+	}
+	return m, nil
+}
+
+func (m *Model) cancelFlagEdit() {
+	if !m.editing {
+		return
+	}
+	if rawIdx, ok := m.rawInputIndex(m.flagCursor); ok {
+		fi, argIdx := m.inputAt(rawIdx)
 		oldVal := ""
 		if argIdx >= 0 {
 			oldVal = m.argValues[argIdx]
@@ -610,15 +657,10 @@ func (m Model) handleFlagEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			oldVal = m.built.FlagValues[fi.Flag().Name]
 		}
 		m.setInputAt(rawIdx, fi.Blur().SetValue(oldVal))
-		m.editing = false
-		m.editErr = ""
-		m.syncDescViewport()
-	default:
-		fi = fi.HandleKey(msg)
-		m.setInputAt(rawIdx, fi)
-		m.refreshEditErr(fi)
 	}
-	return m, nil
+	m.editing = false
+	m.editErr = ""
+	m.syncDescViewport()
 }
 
 func (m *Model) refreshEditErr(fi flaginput.FlagInput) {
@@ -643,23 +685,7 @@ func (m Model) handleCmd(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, func() tea.Msg { return ExitCommandMsg{Command: m.built.String()} }
 		}
 	case "c":
-		if m.built != nil {
-			cmdStr := m.built.String()
-			if !m.clip.Available() {
-				// No native clipboard tool (e.g. headless SSH or container):
-				// fall back immediately to terminal OSC 52 via Bubble Tea.
-				m.copyStatus = copyOSC52
-				m.clampCmdScroll()
-				return m, tea.SetClipboard(cmdStr)
-			}
-			clip := m.clip
-			return m, func() tea.Msg {
-				return copyResultMsg{
-					cmdStr: cmdStr,
-					err:    clip.Write(cmdStr),
-				}
-			}
-		}
+		return m.triggerCopy()
 	case "l", "right":
 		m.cmdScroll++
 		m.clampCmdScroll()
@@ -673,6 +699,27 @@ func (m Model) handleCmd(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.cmdScroll = m.cmdMaxScroll()
 	}
 	return m, nil
+}
+
+func (m Model) triggerCopy() (tea.Model, tea.Cmd) {
+	if m.built == nil {
+		return m, nil
+	}
+	cmdStr := m.built.String()
+	if !m.clip.Available() {
+		// No native clipboard tool (e.g. headless SSH or container):
+		// fall back immediately to terminal OSC 52 via Bubble Tea.
+		m.copyStatus = copyOSC52
+		m.clampCmdScroll()
+		return m, tea.SetClipboard(cmdStr)
+	}
+	clip := m.clip
+	return m, func() tea.Msg {
+		return copyResultMsg{
+			cmdStr: cmdStr,
+			err:    clip.Write(cmdStr),
+		}
+	}
 }
 
 // cmdBarAvail returns the number of columns available for command text inside
@@ -693,7 +740,7 @@ func (m Model) cmdMaxScroll() int {
 		return 0
 	}
 	plain, _ := m.builtCmdParts()
-	maxScroll := lipgloss.Width(plain) - (m.cmdBarAvail() - m.copyBadgeWidth())
+	maxScroll := lipgloss.Width(plain) - (m.cmdBarAvail() - m.cmdRightPillWidth())
 	if maxScroll < 0 {
 		maxScroll = 0
 	}
@@ -1036,6 +1083,7 @@ func (m Model) buildDescription(node *tree.CommandNode) string {
 func newAltView(content string) tea.View {
 	v := tea.NewView(content)
 	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
 	return v
 }
 
@@ -1054,6 +1102,14 @@ func (m Model) View() tea.View {
 		return newAltView(placed)
 	}
 
+	screen := m.renderScreen()
+	if m.sel.active {
+		screen = applySelectionHighlight(screen, m.sel, m.theme.TreeCursor)
+	}
+	return newAltView(screen)
+}
+
+func (m Model) renderScreen() string {
 	header := m.headerBar()
 
 	treePanel := m.borderedPanel(m.zone == ZoneTree, m.ly.TreeInnerW, m.ly.TreeInnerH,
@@ -1081,16 +1137,24 @@ func (m Model) View() tea.View {
 	case m.pickingTheme:
 		screen = m.renderThemeOverlay(screen)
 	}
-	return newAltView(screen)
+	return screen
 }
 
 func (m Model) footerBar() string {
 	var text string
 	style := m.theme.Dim
-	if m.zone == ZoneFlags && m.editing && m.editErr != "" {
+	switch {
+	case m.zone == ZoneFlags && m.editing && m.editErr != "":
 		text = "  " + m.editErr + "  (fix or Esc: cancel)"
 		style = m.theme.Error
-	} else {
+	case m.selCopyNotice != "":
+		text = "  " + m.selCopyNotice + "  (Esc or click to clear)"
+		if m.selCopyErr {
+			style = m.theme.Error
+		} else {
+			style = m.theme.Success
+		}
+	default:
 		text = "  " + m.footerHints()
 	}
 	if m.width > 0 {
@@ -1099,37 +1163,75 @@ func (m Model) footerBar() string {
 	return style.Width(m.width).Render(text)
 }
 
+type headerLayout struct {
+	pill       string
+	themeLabel string
+	helpLabel  string
+	themeX     int
+	helpX      int
+}
+
+// computeHeaderLayout computes the left title pill and right-aligned header
+// badges once so headerBar rendering and mouse hit-testing stay in exact sync.
+func (m Model) computeHeaderLayout() headerLayout {
+	pill := m.theme.Title.Render(" " + m.binaryName + " explore ")
+	hl := headerLayout{pill: pill}
+	if m.width <= 0 {
+		return hl
+	}
+	if lipgloss.Width(pill) >= m.width {
+		hl.pill = ansi.Truncate(pill, m.width, "")
+		return hl
+	}
+
+	pillW := lipgloss.Width(pill)
+	const helpLabel = "?: help "
+	helpW := lipgloss.Width(helpLabel)
+	if m.theme.Name != "" {
+		themeLabel := "theme: " + m.theme.Name
+		fullW := lipgloss.Width(themeLabel) + 2 + helpW
+		if pillW+2+fullW <= m.width {
+			hl.themeLabel = themeLabel
+			hl.helpLabel = helpLabel
+			hl.themeX = m.width - fullW
+			hl.helpX = m.width - helpW
+			return hl
+		}
+	}
+	if pillW+2+helpW <= m.width {
+		hl.helpLabel = helpLabel
+		hl.helpX = m.width - helpW
+	}
+	return hl
+}
+
 // headerBar renders the title pill on the left and a subtle theme/help status
 // indicator on the right, filled to the full terminal width with the theme's
 // surface background.
 func (m Model) headerBar() string {
-	pill := m.theme.Title.Render(" " + m.binaryName + " explore ")
-	if m.width <= 0 {
-		return pill
-	}
-	if lipgloss.Width(pill) >= m.width {
-		return ansi.Truncate(pill, m.width, "")
-	}
-
-	pillW := lipgloss.Width(pill)
-	var meta string
-	shortMeta := m.theme.Dim.Render("?: help ")
-	if m.theme.Name != "" {
-		fullMeta := m.theme.Dim.Render("theme: " + m.theme.Name + "  ?: help ")
-		if pillW+2+lipgloss.Width(fullMeta) <= m.width {
-			meta = fullMeta
+	hl := m.computeHeaderLayout()
+	if m.width <= 0 || hl.helpLabel == "" {
+		if m.width <= 0 {
+			return hl.pill
 		}
-	}
-	if meta == "" && pillW+2+lipgloss.Width(shortMeta) <= m.width {
-		meta = shortMeta
-	}
-
-	if meta == "" {
-		return lipgloss.PlaceHorizontal(m.width, lipgloss.Left, pill,
+		return lipgloss.PlaceHorizontal(m.width, lipgloss.Left, hl.pill,
 			lipgloss.WithWhitespaceStyle(m.theme.Whitespace))
 	}
-	gap := m.width - pillW - lipgloss.Width(meta)
-	return pill + m.theme.Whitespace.Render(strings.Repeat(" ", gap)) + meta
+
+	var meta string
+	var metaStartX int
+	if hl.themeLabel != "" {
+		meta = m.theme.Dim.Render(hl.themeLabel + "  " + hl.helpLabel)
+		metaStartX = hl.themeX
+	} else {
+		meta = m.theme.Dim.Render(hl.helpLabel)
+		metaStartX = hl.helpX
+	}
+	gap := metaStartX - lipgloss.Width(hl.pill)
+	if gap < 0 {
+		gap = 0
+	}
+	return hl.pill + m.theme.Whitespace.Render(strings.Repeat(" ", gap)) + meta
 }
 
 // borderedPanel sizes content to exact inner dimensions, then wraps in a border.
@@ -1405,13 +1507,14 @@ func (m Model) cmdBarContent() string {
 
 	plain, styled := m.builtCmdParts()
 
-	// Reserve space at the right edge for the copy status badge so it stays
-	// visible regardless of the horizontal scroll position.
-	_, badge := m.copyBadge()
+	// Reserve space at the right edge for the clickable [Copy] pill or copy
+	// status badge so it stays visible regardless of horizontal scroll.
+	pillPlain, pillStyled := m.cmdRightPill()
+	pillW := lipgloss.Width(pillPlain)
 
 	// Columns available for command text after the "> " prefix, the preview
-	// style's horizontal padding, and the (optional) copy status badge.
-	avail := m.cmdBarAvail() - m.copyBadgeWidth()
+	// style's horizontal padding, and the right-hand pill.
+	avail := m.cmdBarAvail() - pillW
 	if avail < 1 {
 		avail = 1
 	}
@@ -1426,7 +1529,34 @@ func (m Model) cmdBarContent() string {
 		// visible window is a substring.
 		body = windowText(plain, m.cmdScroll, avail)
 	}
-	return m.theme.CommandPreview.Render("> " + body + badge)
+	left := m.theme.CommandPreview.Render("> " + body)
+	if pillStyled == "" {
+		return left
+	}
+	gap := m.ly.CmdBarInnerW - lipgloss.Width(left) - pillW
+	if gap < 0 {
+		gap = 0
+	}
+	return left + m.theme.Whitespace.Render(strings.Repeat(" ", gap)) + pillStyled
+}
+
+func (m Model) cmdRightPill() (plain, styled string) {
+	if m.built == nil {
+		return "", ""
+	}
+	if badgePlain, badgeStyled := m.copyBadge(); badgePlain != "" {
+		return badgePlain, badgeStyled
+	}
+	const label = "[Copy]"
+	// Ensure the bar has room for "> ", preview padding, a few command chars, and "  [Copy]".
+	if m.ly.CmdBarInnerW < lipgloss.Width("  "+label)+8 {
+		return "", ""
+	}
+	style := m.theme.Dim
+	if m.zone == ZoneCommand {
+		style = m.theme.Subheading
+	}
+	return "  " + label, m.theme.Whitespace.Render("  ") + style.Render(label)
 }
 
 func (m Model) copyBadge() (plain, styled string) {
@@ -1447,13 +1577,13 @@ func (m Model) copyBadge() (plain, styled string) {
 	default:
 		return "", ""
 	}
-	return "  " + label, "  " + style.Render(label)
+	return "  " + label, m.theme.Whitespace.Render("  ") + style.Render(label)
 }
 
-// copyBadgeWidth returns the number of columns reserved on the right of the
-// command bar for the copy status badge (0 when it is not showing).
-func (m Model) copyBadgeWidth() int {
-	plain, _ := m.copyBadge()
+// cmdRightPillWidth returns the number of columns reserved on the right of the
+// command bar for the copy action pill or status badge (0 when hidden).
+func (m Model) cmdRightPillWidth() int {
+	plain, _ := m.cmdRightPill()
 	return lipgloss.Width(plain)
 }
 

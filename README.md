@@ -14,7 +14,8 @@ An interactive TUI for any [Cobra](https://github.com/spf13/cobra)-based CLI app
 - **Command tree navigation** — Browse all commands and subcommands (including deprecated commands with strikethrough and notices) in an interactive tree with `/` fuzzy search
 - **Flag discovery** — See all flags with types, defaults (dimmed until overridden), required (`*`) and inherited badges, flag-group rules, descriptions, `/` fuzzy search, and quick `i` (local-only) / `r` (required-only) filters
 - **Command builder** — Assemble commands visually with type-aware, validated flag inputs (using each flag's shorthand form when available), positional argument inputs (`cmd.Use` placeholders, `ValidArgs`, and `cmd.Args` validation), live flag-group validation, and per-command session draft retention across tree navigation
-- **Clipboard copy** — Copy the assembled command string to your clipboard (native OS clipboard plus OSC 52 fallback for SSH/tmux/headless terminals, with honest copy status feedback)
+- **Clipboard copy** — Copy the assembled command string to your clipboard (native OS clipboard plus OSC 52 fallback for SSH/tmux/headless terminals, with honest copy status feedback and a clickable `[Copy]` pill)
+- **Mouse support** — Click panels, commands, bool checkboxes, flag rows, header badges (`theme:` / `?: help`), and `[Copy]`; click-and-drag to highlight and auto-copy text inside any panel or the Help modal; scroll any hovered panel or modal with the mouse wheel
 - **Zero-config integration** — Add to any Cobra CLI with a single line of code
 
 ## Installation
@@ -245,6 +246,8 @@ only the focused zone responds to arrow keys and `Enter`.
 | `c` | Command Bar | Copy the command string to the clipboard |
 | `←`/`h`, `→`/`l` | Command Bar | Scroll a long command horizontally |
 | `Home`/`0`, `End`/`$` | Command Bar | Jump to the start / end of the command |
+
+**Mouse:** Click any panel to focus it, click commands to select or expand/collapse, click boolean flags to toggle immediately (click other flags/args to focus and click again to edit), click `[Copy]` in the Command Bar or `theme:` / `?: help` in the header bar, click-and-drag inside any panel (or the `?` Help modal) to highlight and auto-copy text without grabbing panel borders, and use the scroll wheel over any panel, Command Bar, or open modal.
 
 ## Architecture
 

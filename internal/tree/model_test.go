@@ -343,3 +343,83 @@ func TestModel_SetTheme(t *testing.T) {
 	assert.NotEqual(t, darkView, m.View(), "SetTheme must re-render tree rows in the new theme")
 	assert.NotEqual(t, darkSearch, m.SearchView(40), "SetTheme must re-theme the inline search input")
 }
+
+func TestModel_ScrollByClickRowAndBlurSearch(t *testing.T) {
+	// Build a tree with a group ("run" -> "server", "worker"), a runnable parent
+	// ("parent" -> "child"), and extra siblings to force scrolling on a tiny viewport.
+	root := &cobra.Command{Use: "demo"}
+	runGroup := &cobra.Command{Use: "run", Short: "Run tasks"}
+	runGroup.AddCommand(
+		&cobra.Command{Use: "server", RunE: func(_ *cobra.Command, _ []string) error { return nil }},
+		&cobra.Command{Use: "worker", RunE: func(_ *cobra.Command, _ []string) error { return nil }},
+	)
+	runnableParent := &cobra.Command{
+		Use:  "parent",
+		RunE: func(_ *cobra.Command, _ []string) error { return nil },
+	}
+	runnableParent.AddCommand(&cobra.Command{Use: "child", RunE: func(_ *cobra.Command, _ []string) error { return nil }})
+	root.AddCommand(
+		runnableParent,
+		runGroup,
+		&cobra.Command{Use: "status", RunE: func(_ *cobra.Command, _ []string) error { return nil }},
+		&cobra.Command{Use: "version", RunE: func(_ *cobra.Command, _ []string) error { return nil }},
+	)
+
+	node := tree.BuildTree(root, tree.BuildOptions{})
+	m := tree.NewModel(node, theme.Default()).SetSize(40, 3)
+
+	// ScrollBy shifts viewport without moving cursor and clamps cleanly.
+	assert.Equal(t, "demo", m.Cursor().Name)
+	m = m.ScrollBy(2)
+	assert.Equal(t, 2, m.ScrollOffset())
+	assert.Equal(t, "demo", m.Cursor().Name, "ScrollBy must not change cursor")
+	m = m.ScrollBy(50)
+	assert.Equal(t, m.TotalCount()-3, m.ScrollOffset())
+	m = m.ScrollBy(-50)
+	assert.Equal(t, 0, m.ScrollOffset())
+
+	// Expand viewport to see all rows: demo(0), parent(1), run(2), status(3), version(4).
+	m = m.SetSize(40, 10)
+
+	// Click non-runnable group "run" (row 2): toggles expand and emits CommandHighlightedMsg.
+	m, cmd := m.ClickRow(2, 5)
+	require.NotNil(t, cmd)
+	hl, ok := cmd().(tree.CommandHighlightedMsg)
+	require.True(t, ok, "clicking a group must emit CommandHighlightedMsg")
+	assert.Equal(t, "run", hl.Node.Name)
+	assert.Contains(t, m.View(), "server", "clicking collapsed group must expand its children")
+
+	// Click runnable leaf "server" (row 3 after expansion): emits CommandSelectedMsg.
+	m, cmd = m.ClickRow(3, 8)
+	require.NotNil(t, cmd)
+	sel, ok := cmd().(tree.CommandSelectedMsg)
+	require.True(t, ok, "clicking a runnable leaf must emit CommandSelectedMsg")
+	assert.Equal(t, "server", sel.Node.Name)
+
+	// Click runnable parent "parent" (row 1) off-chevron: selects it.
+	m, cmd = m.ClickRow(1, 6)
+	require.NotNil(t, cmd)
+	sel, ok = cmd().(tree.CommandSelectedMsg)
+	require.True(t, ok, "first click off-chevron on runnable parent must emit CommandSelectedMsg")
+	assert.Equal(t, "parent", sel.Node.Name)
+
+	// Click "parent" on chevron (depth=1 -> chevron cols 2..3): expands children.
+	m, cmd = m.ClickRow(1, 2)
+	require.NotNil(t, cmd)
+	assert.IsType(t, tree.CommandHighlightedMsg{}, cmd())
+	assert.Contains(t, m.View(), "child", "clicking chevron on runnable parent must expand children")
+
+	// Re-clicking already-focused runnable parent off-chevron toggles collapse (wasCursor branch).
+	m, cmd = m.ClickRow(1, 6)
+	require.NotNil(t, cmd)
+	assert.IsType(t, tree.CommandHighlightedMsg{}, cmd())
+	assert.NotContains(t, m.View(), "child", "re-clicking already-focused runnable parent off-chevron must collapse it")
+
+	// BlurSearch exits search input mode while preserving active query.
+	m, _ = m.Update(keyMsg("/"))
+	m = typeTreeSearch(m, "stat")
+	require.True(t, m.IsSearching())
+	m = m.BlurSearch()
+	assert.False(t, m.IsSearching())
+	assert.Equal(t, "stat", m.Query())
+}
