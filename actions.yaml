@@ -1,0 +1,327 @@
+apiVersion: scafctl.io/v1
+kind: Solution
+
+metadata:
+  name: cobra-explorer-actions
+  version: 1.0.0
+  displayName: cobra-explorer Actions
+  description: Build, format, lint, test, benchmark, and clean actions for cobra-explorer.
+  category: developer-tools
+  tags:
+    - ci
+    - build
+    - lint
+    - test
+    - library
+
+bundle:
+  plugins:
+    - name: directory
+      kind: provider
+      version: ">=0.2.1"
+    - name: exec
+      kind: provider
+      version: ">=0.7.1"
+    - name: metadata
+      kind: provider
+      version: ">=0.3.0"
+
+spec:
+  resolvers:
+    runtimeInfo:
+      description: Host platform metadata
+      resolve:
+        with:
+          - provider: metadata
+
+    demoBinaryPath:
+      description: Platform-aware demo binary output path (.exe on Windows)
+      type: string
+      resolve:
+        with:
+          - provider: static
+            inputs:
+              value:
+                expr: '"dist/demo" + (_.runtimeInfo.os == "windows" ? ".exe" : "")'
+
+  workflow:
+    env:
+      CGO_ENABLED: "0"
+    actions:
+      ensure-dist-dir:
+        description: Ensure the dist directory exists
+        explicit: true
+        internal: true
+        when:
+          expr: '!filepath.exists("dist")'
+        provider: directory
+        inputs:
+          operation: mkdir
+          path: dist
+          createDirs: true
+
+      ensure-cover-dir:
+        description: Ensure the cover directory exists
+        explicit: true
+        internal: true
+        when:
+          expr: '!filepath.exists("cover")'
+        provider: directory
+        inputs:
+          operation: mkdir
+          path: cover
+          createDirs: true
+
+      build:
+        description: Compile all packages in the module
+        explicit: true
+        provider: exec
+        inputs:
+          command: go
+          args:
+            - build
+            - ./...
+          echo: true
+
+      build-example:
+        description: Build the interactive demo CLI into dist/demo(.exe on Windows)
+        explicit: true
+        dependsOn:
+          - ensure-dist-dir
+        sources:
+          - "**/*.go"
+          - "go.mod"
+          - "go.sum"
+        generates:
+          - "dist/demo{,.exe}"
+        fingerprint:
+          scope: files
+        provider: exec
+        inputs:
+          command: go
+          args:
+            expr: '["build", "-ldflags", "-s -w", "-o", _.demoBinaryPath, "./examples/basic/"]'
+          echo: true
+
+      test:
+        description: Run unit tests with race detection enabled
+        explicit: true
+        provider: exec
+        inputs:
+          env:
+            CGO_ENABLED: "1"
+          command: go
+          args:
+            - test
+            - -race
+            - -shuffle=on
+            - -count=1
+            - -timeout
+            - 5m
+            - ./...
+          echo: true
+
+      test-cover:
+        description: Run unit tests with race detection and atomic coverage output
+        explicit: true
+        dependsOn:
+          - ensure-cover-dir
+        provider: exec
+        inputs:
+          env:
+            CGO_ENABLED: "1"
+          command: go
+          args:
+            - test
+            - -race
+            - -shuffle=on
+            - -count=1
+            - -coverprofile=cover/cover.out
+            - -covermode=atomic
+            - ./...
+          echo: true
+
+      cover-html:
+        description: Render HTML coverage report into cover/coverage.html
+        explicit: true
+        dependsOn:
+          - test-cover
+        provider: exec
+        inputs:
+          command: go
+          args:
+            - tool
+            - cover
+            - -html=cover/cover.out
+            - -o
+            - cover/coverage.html
+          echo: true
+
+      format-check:
+        description: Verify Go source files are formatted with gofmt -s
+        explicit: true
+        provider: exec
+        inputs:
+          command: |
+            set -e
+            unformatted="$(gofmt -s -l .)"
+            if [ -n "$unformatted" ]; then
+              printf '%s\n' "$unformatted"
+              echo "Run 'gofmt -s -w .' to format the listed files." >&2
+              exit 1
+            fi
+
+      fmt:
+        description: Format Go source files in place with gofmt -s
+        explicit: true
+        provider: exec
+        inputs:
+          command: gofmt
+          args:
+            - -s
+            - -w
+            - .
+          echo: true
+
+      vet:
+        description: Run go vet across the module
+        explicit: true
+        provider: exec
+        inputs:
+          command: go
+          args:
+            - vet
+            - ./...
+          echo: true
+
+      lint:
+        description: Run golangci-lint across the module
+        explicit: true
+        provider: exec
+        inputs:
+          command: golangci-lint
+          args:
+            - run
+            - ./...
+          echo: true
+
+      lint-fix:
+        description: Run golangci-lint with auto-fix across the module
+        explicit: true
+        provider: exec
+        inputs:
+          command: golangci-lint
+          args:
+            - run
+            - --fix
+            - ./...
+          echo: true
+
+      bench:
+        description: Run Go benchmarks with memory allocation stats
+        explicit: true
+        provider: exec
+        inputs:
+          command: go
+          args:
+            - test
+            - -bench=.
+            - -benchmem
+            - "-run=^$"
+            - -count=1
+            - ./...
+          echo: true
+
+      mod-tidy:
+        description: Tidy Go module dependencies
+        explicit: true
+        provider: exec
+        inputs:
+          command: go
+          args:
+            - mod
+            - tidy
+          echo: true
+
+      mod-verify:
+        description: Verify Go module dependencies
+        explicit: true
+        provider: exec
+        inputs:
+          command: go
+          args:
+            - mod
+            - verify
+          echo: true
+
+      clean-dist:
+        description: Remove dist build artifact directory
+        explicit: true
+        internal: true
+        when:
+          expr: 'filepath.exists("dist")'
+        provider: directory
+        inputs:
+          operation: rmdir
+          path: dist
+          force: true
+
+      clean-cover:
+        description: Remove cover output directory
+        explicit: true
+        internal: true
+        when:
+          expr: 'filepath.exists("cover")'
+        provider: directory
+        inputs:
+          operation: rmdir
+          path: cover
+          force: true
+
+      clean-coverage-file:
+        description: Remove root coverage.out file
+        explicit: true
+        internal: true
+        when:
+          expr: 'filepath.exists("coverage.out")'
+        provider: file
+        inputs:
+          operation: delete
+          path: coverage.out
+
+      clean-coverage-html:
+        description: Remove root coverage.html file
+        explicit: true
+        internal: true
+        when:
+          expr: 'filepath.exists("coverage.html")'
+        provider: file
+        inputs:
+          operation: delete
+          path: coverage.html
+
+      clean:
+        description: Remove local build and coverage artifacts
+        explicit: true
+        dependsOn:
+          - clean-dist
+          - clean-cover
+          - clean-coverage-file
+          - clean-coverage-html
+        provider: message
+        inputs:
+          type: success
+          message: "Cleaned build and coverage artifacts."
+
+      ci:
+        description: Full local CI pipeline (format-check, lint, test, and build)
+        explicit: true
+        dependsOn:
+          - format-check
+          - lint
+          - test
+          - build
+        provider: message
+        inputs:
+          type: success
+          message: "CI checks passed (format-check, lint, test, build)."

@@ -47,8 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Lower `go.mod` minimum Go version from `1.27.1` to `1.26.0` (matching the
-  Bubble Tea v2 dependency floor) and update `README.md` accordingly.
+- Require Go 1.27.5 or later in `go.mod` and update `README.md` accordingly.
 - Theme flag and argument input rows dynamically: precompute `Theme.Whitespace`
   (removing all inline `lipgloss.NewStyle()` calls from `View` paths), size the
   flag/arg label column to the longest name in the command (`16..28` cols),

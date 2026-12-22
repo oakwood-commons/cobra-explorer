@@ -29,9 +29,11 @@ go.work.sum
 .DS_Store
 Thumbs.db
 
-# Build
+# Build & scafctl
 /bin/
+/cover/
 /dist/
+/.scafctl/
 
 # Doc placeholder for demo GIF
 # doc/demo.gif should be committed when available

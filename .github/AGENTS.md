@@ -1,5 +1,7 @@
 # Agents
 
+See root [`AGENTS.md`](../AGENTS.md) for repository commands (`actions.yaml`), package layout, and key invariants.
+
 ## Feature Developer
 
 When implementing a new feature for cobra-explorer:
@@ -18,7 +20,7 @@ When fixing a bug:
 
 1. Write a failing test that reproduces the issue
 2. Fix the minimal code to make the test pass
-3. Verify no regressions with `task ci`
+3. Verify no regressions with `scafctl run action ci`
 4. Add a changelog entry under `### Fixed`
 
 ## TUI Component Author

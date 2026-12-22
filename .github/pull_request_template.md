@@ -12,8 +12,8 @@ Fixes #
 
 ## Checklist
 
-- [ ] Tests pass (`task test`)
-- [ ] Lint passes (`task lint`)
+- [ ] Tests pass (`scafctl run action test`)
+- [ ] Lint passes (`scafctl run action lint`)
 - [ ] Commits are signed off (DCO)
 - [ ] CHANGELOG.md updated (if user-facing change)
 - [ ] README.md updated (if public API change)

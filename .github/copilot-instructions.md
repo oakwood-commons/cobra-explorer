@@ -1,5 +1,9 @@
 # Copilot Instructions for cobra-explorer
 
+<!-- copilot-review:start -->
+For pull request code review, follow the review contract in [`REVIEW.md`](../REVIEW.md) at the repo root. It is the single source of truth; do not duplicate it here.
+<!-- copilot-review:end -->
+
 ## Git and Release Policy (read first)
 
 **The agent must never write to git history or publish releases. Committing, tagging, and releasing are human-only actions, always performed manually by a person.**
@@ -57,7 +61,7 @@ The `design/` directory contains the initial design spec:
 ### Go Style
 
 - Follow standard Go conventions (`gofmt`, `go vet`)
-- Use `golangci-lint` with the project's `.golangci.yml` configuration
+- Use `golangci-lint` with the project's `.golangci.yaml` configuration
 - Prefer returning errors over panicking
 - Use `fmt.Errorf("cobra-explorer: %w", err)` for error wrapping
 
@@ -100,6 +104,22 @@ The `design/` directory contains the initial design spec:
 - Whenever a change alters how the application is interacted with or how it behaves (key bindings, flag input behavior, panel navigation, options, visible output, etc.), check the change against `README.md`.
 - If the observable behavior described in `README.md` no longer matches, update `README.md` in the same change so the docs stay accurate.
 - This applies to behavior changes even when not explicitly asked to update docs — treat the doc update as part of completing the behavior change.
+
+## Build & Test Commands
+
+Repository tasks live in root [`actions.yaml`](../actions.yaml) (see [`AGENTS.md`](../AGENTS.md) for the full command list and invariants):
+
+~~~bash
+scafctl run action build         # Compile all packages (go build ./...)
+scafctl run action test          # Run tests with -race and -shuffle=on
+scafctl run action test-cover    # Run tests with atomic coverage into cover/cover.out
+scafctl run action format-check  # Verify gofmt -s formatting
+scafctl run action lint          # Run golangci-lint
+scafctl run action lint-fix      # Run golangci-lint with auto-fix
+scafctl run action bench         # Run Go benchmarks
+scafctl run action clean         # Remove build and coverage artifacts
+scafctl run action ci            # Full local CI pipeline
+~~~
 
 ## Common Tasks
 

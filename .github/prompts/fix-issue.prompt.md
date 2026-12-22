@@ -1,5 +1,5 @@
 ---
-description: "Take a GitHub issue from intake to fix in cobra-explorer: read the issue, produce a plan, implement a test-first fix, drive task ci to green, sync docs, then output a ready-to-run DCO-signed Conventional Commits command WITHOUT committing."
+description: "Take a GitHub issue from intake to fix in cobra-explorer: read the issue, produce a plan, implement a test-first fix, drive scafctl run action ci to green, sync docs, then output a ready-to-run DCO-signed Conventional Commits command WITHOUT committing."
 name: "Fix Issue"
 argument-hint: "GitHub issue URL or number (e.g. #123 or https://github.com/owner/repo/issues/123), plus optional extra context"
 agent: "agent"
@@ -93,8 +93,8 @@ Follow the repo's test-first approach (see `.github/prompts/fix-bug.prompt.md`):
 
 Drive the full local CI to green:
 
-- Run `task ci` (runs `fmt`, `vet`, `lint`, `test`, `build`).
-- If formatting changed files, re-review and re-run. If a check fails, fix the root
+- Run `scafctl run action ci` (runs `format-check`, `lint`, `test`, `build`).
+- If `format-check` fails, run `scafctl run action fmt`, re-review, and re-run. If a check fails, fix the root
   cause and re-run until everything passes.
 - Report the final pass/fail status of each check.
 
@@ -129,7 +129,7 @@ End your response with the checklist results and the command, for example:
 Issue:     #123 — stepper input ignores negative step values
 Fix:       internal/flaginput/stepper.go — clamp + allow negative step
 Tests:     added TestStepperNegativeStep (model state)
-Checks:    fmt ✓  vet ✓  lint ✓  test ✓  build ✓
+Checks:    format-check ✓  lint ✓  test ✓  build ✓
 CHANGELOG: added 1 entry under Unreleased > Fixed
 README:    no user-facing change; left as-is
 ```
