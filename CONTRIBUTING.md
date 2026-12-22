@@ -32,7 +32,7 @@ git commit --amend -s
    ```
 4. Run tests to verify your setup:
    ```bash
-   task test
+   scafctl run action test
    ```
 
 ## Development Workflow
@@ -50,21 +50,22 @@ git commit --amend -s
 3. Write or update tests as appropriate
 4. Run the full CI check locally:
    ```bash
-   task ci
+   scafctl run action ci
    ```
 5. Commit with a clear message and sign off (`-s` flag)
 6. Push and open a pull request
 
 ### Running CI Locally
 
-This project uses [Task](https://taskfile.dev) as its task runner:
+Repository tasks live in root [`actions.yaml`](actions.yaml) and are run with [scafctl](https://github.com/oakwood-commons/scafctl):
 
 ```bash
-task ci          # Run all checks (fmt, vet, lint, test, build)
-task test        # Run tests with race detection
-task lint        # Run golangci-lint
-task cover       # Generate coverage report
-task fmt         # Format code
+scafctl run action ci            # Run all checks (format-check, lint, test, build)
+scafctl run action test          # Run tests with race detection
+scafctl run action test-cover    # Run tests with coverage output in cover/cover.out
+scafctl run action lint          # Run golangci-lint
+scafctl run action format-check  # Check gofmt -s formatting
+scafctl run action fmt           # Format Go source files in place
 ```
 
 ### Commit Messages
@@ -84,7 +85,7 @@ test: add integration tests for the command builder
 ### Go Style
 
 - Follow [Effective Go](https://go.dev/doc/effective-go) and the [Go Code Review Comments](https://go.dev/wiki/CodeReviewComments)
-- Run `gofmt` and `golangci-lint` before committing (`task ci`)
+- Run `gofmt` and `golangci-lint` before committing (`scafctl run action ci`)
 - Keep the public API surface minimal — use `internal/` for implementation details
 
 ### Architecture

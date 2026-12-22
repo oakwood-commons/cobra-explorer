@@ -17,7 +17,7 @@ You are fixing a bug in cobra-explorer. Follow a test-first (TDD) approach.
    - Call Update() with the triggering message
    - Assert the expected model state
 4. Fix the minimal code to make the test pass
-5. Run `task ci` to verify no regressions
+5. Run `scafctl run action ci` to verify no regressions
 6. Add a CHANGELOG entry under `[Unreleased] > Fixed`
 
 ## Rules

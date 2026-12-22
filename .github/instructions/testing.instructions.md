@@ -57,13 +57,13 @@ func TestFlagInput_Types(t *testing.T) {
 
 ```bash
 # All tests
-task test
+scafctl run action test
 
 # Specific package
 go test -v ./internal/tree/...
 
 # With coverage
-task cover
+scafctl run action test-cover
 
 # Race detection (always in CI)
 go test -race ./...

@@ -1,5 +1,7 @@
 # Agents
 
+See root [`AGENTS.md`](../AGENTS.md) for repository commands (`actions.yaml`), package layout, and key invariants.
+
 ## Feature Developer
 
 When implementing a new feature for cobra-explorer:
@@ -18,7 +20,7 @@ When fixing a bug:
 
 1. Write a failing test that reproduces the issue
 2. Fix the minimal code to make the test pass
-3. Verify no regressions with `task ci`
+3. Verify no regressions with `scafctl run action ci`
 4. Add a changelog entry under `### Fixed`
 
 ## TUI Component Author
@@ -36,10 +38,4 @@ When creating a new TUI component:
 
 ## Reviewer
 
-When reviewing changes:
-
-1. Ensure no new exports in `explore/` without justification
-2. Verify Cobra command tree is never mutated
-3. Check that `tea.Cmd` is used for side effects, not goroutines
-4. Confirm lipgloss usage follows the panel sizing rules in copilot-instructions.md
-5. Verify DCO sign-off on all commits
+For pull request code review, follow [`REVIEW.md`](../REVIEW.md) at the repository root (the single source of truth for review criteria).

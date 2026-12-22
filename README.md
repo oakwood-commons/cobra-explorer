@@ -1,7 +1,7 @@
 # cobra-explorer
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/oakwood-commons/cobra-explorer/explore.svg)](https://pkg.go.dev/github.com/oakwood-commons/cobra-explorer/explore)
-[![CI](https://github.com/oakwood-commons/cobra-explorer/actions/workflows/test.yml/badge.svg)](https://github.com/oakwood-commons/cobra-explorer/actions/workflows/test.yml)
+[![CI](https://github.com/oakwood-commons/cobra-explorer/actions/workflows/ci.yaml/badge.svg)](https://github.com/oakwood-commons/cobra-explorer/actions/workflows/ci.yaml)
 
 An interactive TUI for any [Cobra](https://github.com/spf13/cobra)-based CLI application. Browse the full command tree, inspect flags and documentation, and build commands visually — all without memorizing help output.
 
@@ -24,7 +24,7 @@ An interactive TUI for any [Cobra](https://github.com/spf13/cobra)-based CLI app
 go get github.com/oakwood-commons/cobra-explorer
 ```
 
-Requires Go 1.26 or later.
+Requires Go 1.27.5 or later.
 
 ## Quick Start
 
@@ -121,10 +121,11 @@ go build -o bin/demo ./examples/basic
 ./bin/demo run server --port 8080
 ```
 
-If you use [Task](https://taskfile.dev), the same demo is available as a one-liner:
+If you use [scafctl](https://github.com/oakwood-commons/scafctl), you can also build the demo binary via [`actions.yaml`](actions.yaml):
 
 ```bash
-task example   # runs: go run ./examples/basic/ explore
+scafctl run action build-example
+./dist/demo explore
 ```
 
 Inside the TUI, use the [key bindings](#key-bindings) below to browse the command tree, edit flags, and build a command.
@@ -266,26 +267,23 @@ The library introspects your Cobra command tree at startup (read-only, never mut
 
 ## Development
 
-This project uses [Task](https://taskfile.dev) as its task runner.
+Repository tasks are defined in [`actions.yaml`](actions.yaml) and executed with [scafctl](https://github.com/oakwood-commons/scafctl):
 
 ```bash
-# Install task (macOS)
-brew install go-task
-
-# Run tests
-task test
+# Run tests with race detection
+scafctl run action test
 
 # Run linter
-task lint
+scafctl run action lint
 
-# Run the example
-task example
+# Build the demo CLI into dist/demo
+scafctl run action build-example
 
-# Run all CI checks locally
-task ci
+# Run all CI checks locally (format-check, lint, test, build)
+scafctl run action ci
 
-# List all available tasks
-task
+# Validate actions.yaml
+scafctl validate -f actions.yaml
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines.

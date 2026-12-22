@@ -1,5 +1,5 @@
 ---
-description: "Pre-push release check for cobra-explorer: verify the CHANGELOG captures every change, confirm the README matches the current code, run all local checks (task ci) until green, then output a ready-to-run DCO-signed Conventional Commits git command WITHOUT committing."
+description: "Pre-push release check for cobra-explorer: verify the CHANGELOG captures every change, confirm the README matches the current code, run all local checks (scafctl run action ci) until green, then output a ready-to-run DCO-signed Conventional Commits git command WITHOUT committing."
 name: "Prepare Release"
 argument-hint: "Optional: release version or extra context for the commit message"
 agent: "agent"
@@ -80,8 +80,8 @@ in this same pass. Leave it unchanged only if everything already matches.
 
 Run the full local CI and drive it to green:
 
-- `task ci` (runs `fmt`, `vet`, `lint`, `test`, `build`)
-- If formatting changed files, re-review and re-run.
+- `scafctl run action ci` (runs `format-check`, `lint`, `test`, `build`)
+- If `format-check` fails, run `scafctl run action fmt`, re-review, and re-run.
 - If a check fails, diagnose and fix the root cause, then re-run until everything passes.
 - If a failure is genuinely unrelated to the branch and can't be fixed here, stop and report it
   clearly instead of producing a commit command for broken code.
@@ -109,7 +109,7 @@ End your response with the checklist results and the command, for example:
 ```text
 CHANGELOG: updated (added 2 entries under Unreleased > Added)
 README:    updated options table; rest already current
-Checks:    fmt ✓  vet ✓  lint ✓  test ✓  build ✓
+Checks:    format-check ✓  lint ✓  test ✓  build ✓
 ```
 
 ```bash
