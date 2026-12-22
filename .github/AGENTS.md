@@ -38,10 +38,4 @@ When creating a new TUI component:
 
 ## Reviewer
 
-When reviewing changes:
-
-1. Ensure no new exports in `explore/` without justification
-2. Verify Cobra command tree is never mutated
-3. Check that `tea.Cmd` is used for side effects, not goroutines
-4. Confirm lipgloss usage follows the panel sizing rules in copilot-instructions.md
-5. Verify DCO sign-off on all commits
+For pull request code review, follow [`REVIEW.md`](../REVIEW.md) at the repository root (the single source of truth for review criteria).

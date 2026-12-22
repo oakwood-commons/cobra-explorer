@@ -65,7 +65,7 @@ go run ./examples/basic explore
 ## Commits and PRs
 
 - Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
-- Every commit must include both DCO sign-off (`-s`) and a cryptographic signature (`-S`): `git commit -s -S`.
+- Every non-merge branch commit must include both DCO sign-off (`-s`) and a cryptographic signature (`-S`): `git commit -s -S` (verified by `CI / DCO` and branch protection; GitHub's synthetic `refs/pull/<N>/merge` ref is an unsigned test-merge commit).
 - Keep all code, comments, docs, and examples strictly public open-source content.
 - Required pull request checks are `CI / DCO`, `CI / Lint`, and `CI / Test`.
 - Follow `REVIEW.md` for code review criteria.

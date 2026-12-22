@@ -94,6 +94,11 @@ Concretely, do not flag:
 - **Defensive guards for non-existent callers** -- input validation on internal
   paths with no external input, or nil checks where the value provably cannot
   be nil.
+- **Commit sign-off or cryptographic signatures on synthetic PR merge commits**
+  -- `CI / DCO` and GitHub branch protection verify non-merge branch commits
+  (`git rev-list --no-merges`); review sandboxes commonly check out GitHub's
+  unsigned `refs/pull/<N>/merge` test-merge commit at `HEAD` rather than the
+  branch tip.
 
 ## Follow the implication
 
